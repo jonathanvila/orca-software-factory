@@ -1,0 +1,5 @@
+config/factory.env
+.factory/runs/*
+!.factory/runs/.gitkeep
+*.log
+.env

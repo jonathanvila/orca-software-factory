@@ -1,0 +1,41 @@
+# Free OpenCode models only (verified against the operator's `opencode models` output).
+# All roles are configurable. Availability, quotas and model behaviour may change.
+# The current free catalogue is served through the OpenCode provider; reviewer separation
+# is therefore model-level, not provider-level. Require a human review for high-risk changes.
+
+agent_cli: opencode2
+
+roles:
+  coordinator:
+    model: "opencode/mimo-v2.6-flash-free"
+    note: "Free model; coordinate workflow and validate artefact presence. Keep decisions evidence-based."
+  spec_validator:
+    model: "opencode/hy4-flash-free"
+    note: "Free model; validate completeness and raise blocking questions."
+  architect:
+    model: "opencode/deepseek-v4.1-flash-free"
+    note: "Free model; perform feasibility analysis and technical planning."
+  developer:
+    model: "opencode/big-pickle"
+    note: "Free model; implementation candidate. Validate coding quality on a representative task."
+  independent_reviewer:
+    model: "opencode/nemotron-3.5-super-vl-free"
+    note: "Different model from developer, but same OpenCode provider."
+    independence_requirement: >
+      This is a different model from the implementation model, but both are served
+      through the OpenCode provider. This is not provider-level independence.
+      For high-risk changes, require human review or later configure a reviewer
+      from a genuinely separate provider.
+
+# Other free models observed on this machine; use as replacements after testing:
+# opencode/flint-v1.1-free
+# opencode/iceman-free
+# opencode/muse-ember-1.1-free
+# opencode/nemotron-3.5-lightning-free
+# opencode/subq-savant-1.4-free
+
+# Local Ollama models were intentionally excluded because the current request is
+# to use free models available through OpenCode:
+# ollama/gemma4:26b
+# ollama/qwen3-coder:latest
+# ollama/qwen2.5-coder:0.5b

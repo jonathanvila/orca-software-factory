@@ -1,0 +1,73 @@
+workflow:
+  id: jira-to-mr
+  version: 0.1.0
+  description: Jira issue plus approved SDD to reviewed GitLab merge request and Teams notification.
+  runtime_contract: factory-spec/contracts/workflow-step.schema.json
+  source_of_truth:
+    issue_snapshot: required
+    sdd_snapshot: required
+    approved_plan_snapshot: required_before_implementation
+
+defaults:
+  max_phase_attempts: 3
+  max_review_cycles: 2
+  human_wait_consumes_retry: false
+  require_evidence_before_transition: true
+  require_human_approval_before_mr: true
+
+phases:
+  - id: spec_validation
+    agent: spec_validator
+    outputs: [validation_report.json, questions.md]
+    success: PASS
+    human_outcome: QUESTIONS
+    failure: FAIL
+    next: feasibility
+
+  - id: feasibility
+    agent: architect
+    outputs: [feasibility-report.md, feasibility.json]
+    success: PASS
+    human_outcome: QUESTIONS
+    failure: BLOCKED
+    next: planning
+
+  - id: planning
+    agent: architect
+    outputs: [technical-plan.md, plan.json]
+    success: READY
+    human_outcome: QUESTIONS
+    requires_human_approval: true
+    next: implementation
+
+  - id: implementation
+    agent: developer
+    outputs: [implementation-report.md, changed-files.json]
+    next: testing
+
+  - id: testing
+    agent: developer
+    outputs: [test-report.md, test-results.json]
+    success: PASS
+    failure: IMPLEMENTATION
+    next: independent_review
+
+  - id: independent_review
+    agent: independent_reviewer
+    inputs: [issue_snapshot, sdd_snapshot, feasibility_report, approved_plan, git_diff, test_evidence]
+    outputs: [review-report.md, review.json]
+    success: APPROVED
+    changes_requested: IMPLEMENTATION
+    max_cycles: 2
+    next: mr_creation
+
+  - id: mr_creation
+    agent: publisher
+    requires_human_approval: true
+    outputs: [merge-request.json, merge-request-description.md]
+    next: teams_notification
+
+  - id: teams_notification
+    agent: notifier
+    outputs: [teams-notification.json]
+    next: completed

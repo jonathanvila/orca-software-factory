@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+ISSUE="${1:?Usage: start-spec-validator ISSUE-KEY}"
+RUN_DIR="$ROOT/.factory/runs/$ISSUE"
+[[ -f "$RUN_DIR/run.json" && -f "$RUN_DIR/spec-validation-task.id" ]] || { echo "Run/task records not found" >&2; exit 2; }
+RUN_ID="$(jq -r '.run_id' "$RUN_DIR/run.json")"
+TASK_ID="$(cat "$RUN_DIR/spec-validation-task.id")"
+REPO="$(jq -r '.repository' "$RUN_DIR/run.json")"
+MODEL="${FACTORY_SPEC_VALIDATOR_MODEL:-opencode/hy4-flash-free}"
+
+# OpenCode model selection is supported only with an existing worktree and a verified CLI.
+# Start on the existing repository worktree first; create a dedicated worktree for implementation.
+orca-ide orchestration worker-start \
+  --task "$TASK_ID" \
+  --run "$RUN_ID" \
+  --agent opencode2 \
+  --model "$MODEL" \
+  --worktree "path:$REPO" \
+  --timeout-ms 600000 \
+  --json

@@ -1,0 +1,17 @@
+gates:
+  spec_validation:
+    require: [jira_snapshot, sdd_snapshot, requirement_ids, acceptance_criteria]
+  feasibility:
+    require: [repository_scan, affected_components, risks, blockers]
+  planning:
+    require: [implementation_steps, test_plan, rollback_or_migration_plan, human_approval]
+  implementation:
+    require: [diff, implementation_report]
+  testing:
+    require: [test_command_log, test_results, no_unexplained_failures]
+  independent_review:
+    require: [review_report, requirement_traceability, no_critical_findings]
+  mr_creation:
+    require: [human_approval, issue_link, sdd_revision, test_summary, review_summary]
+  notification:
+    require: [mr_url, notification_receipt]

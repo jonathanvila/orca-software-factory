@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Factory workflow step contract",
+  "type": "object",
+  "required": [
+    "id",
+    "instructions",
+    "inputs",
+    "outputs",
+    "validation",
+    "retry",
+    "timeout"
+  ],
+  "properties": {
+    "id": {
+      "type": "string"
+    },
+    "instructions": {
+      "type": "string"
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "outputs": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "scripts": {
+      "type": "object",
+      "properties": {
+        "pre": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "post": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "validation": {
+      "type": "object",
+      "required": [
+        "required_evidence"
+      ],
+      "properties": {
+        "required_evidence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "command": {
+          "type": "string"
+        }
+      }
+    },
+    "retry": {
+      "type": "object",
+      "required": [
+        "max_attempts"
+      ],
+      "properties": {
+        "max_attempts": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "timeout": {
+      "type": "object",
+      "required": [
+        "minutes"
+      ],
+      "properties": {
+        "minutes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "human_interaction": {
+      "type": "object",
+      "properties": {
+        "allowed": {
+          "type": "boolean"
+        },
+        "gate_on_questions": {
+          "type": "boolean"
+        }
+      }
+    },
+    "model": {
+      "type": "string"
+    }
+  }
+}

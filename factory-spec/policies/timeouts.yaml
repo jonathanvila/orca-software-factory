@@ -1,0 +1,14 @@
+defaults:
+  phase_timeout_minutes: 45
+  worker_start_timeout_seconds: 120
+  human_wait_timeout_hours: 72
+  run_timeout_hours: 24
+overrides:
+  spec_validation: 10
+  feasibility: 30
+  planning: 45
+  implementation: 180
+  testing: 90
+  independent_review: 45
+  mr_creation: 10
+  teams_notification: 5

@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+ISSUE=""
+REPO=""
+OBJECTIVE=""
+
+while (($#)); do
+  case "$1" in
+    --issue) ISSUE="${2:?missing issue}"; shift 2 ;;
+    --repo) REPO="${2:?missing repo}"; shift 2 ;;
+    --objective) OBJECTIVE="${2:?missing objective}"; shift 2 ;;
+    -h|--help)
+      echo "Usage: $0 --issue PROJ-123 --repo /path/to/repo --objective 'Implement issue'"
+      exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+[[ -n "$ISSUE" && -n "$REPO" && -n "$OBJECTIVE" ]] || { echo "Missing required arguments" >&2; exit 2; }
+[[ -d "$REPO/.git" || -f "$REPO/.git" ]] || { echo "Not a git repository: $REPO" >&2; exit 2; }
+command -v orca-ide >/dev/null || { echo "orca-ide not found" >&2; exit 127; }
+command -v jq >/dev/null || { echo "jq not found" >&2; exit 127; }
+
+RUN_DIR="$ROOT/.factory/runs/$ISSUE"
+mkdir -p "$RUN_DIR"
+if [[ -f "$RUN_DIR/run.json" ]]; then
+  echo "Run record already exists at $RUN_DIR/run.json; refusing to create a duplicate."
+  echo "Inspect it and use the recovery/resume procedure."
+  exit 3
+fi
+
+RUN_HOME="$REPO"
+RUN_JSON="$(orca-ide orchestration run-create --objective "$OBJECTIVE" --json)"
+printf '%s\n' "$RUN_JSON" > "$RUN_DIR/run-create-receipt.json"
+
+# Orca JSON response shape can vary by receipt/version. Preserve the full receipt,
+# and require operator confirmation of the run ID rather than guessing a field.
+RUN_ID="$(printf '%s' "$RUN_JSON" | jq -r '.run.id // .runId // .id // empty')"
+if [[ -z "$RUN_ID" ]]; then
+  echo "Could not safely extract Run ID. Full receipt saved to $RUN_DIR/run-create-receipt.json" >&2
+  echo "Inspect the receipt, then record run_id in $RUN_DIR/run.json manually." >&2
+  exit 4
+fi
+
+cat > "$RUN_DIR/run.json" <<EOF
+{
+  "issue_key": "$ISSUE",
+  "run_id": "$RUN_ID",
+  "objective": $(jq -Rn --arg s "$OBJECTIVE" '$s'),
+  "repository": $(jq -Rn --arg s "$REPO" '$s'),
+  "runtime": "orca",
+  "runtime_version": "1.4.319",
+  "agent_cli": "opencode2",
+  "state": "SPEC_VALIDATION",
+  "created_at": "$(date -Is)"
+}
+EOF
+
+TASK_SPEC="$(cat <<EOF
+Role: spec_validator
+Issue: $ISSUE
+Objective: Validate the Jira issue definition and its linked Markdown SDD.
+Repository: $REPO
+Instructions: Read factory-spec/agents/spec-validator.md from the factory repository or supplied prompt bundle. Do not implement. Return PASS, QUESTIONS or FAIL and create validation_report.json and questions.md.
+Required evidence: Jira issue snapshot, SDD snapshot, validation report, requirement and acceptance-criteria traceability.
+EOF
+)"
+TASK_JSON="$(orca-ide orchestration task-create --spec "$TASK_SPEC" --task-title "$ISSUE spec validation" --run "$RUN_ID" --json)"
+printf '%s\n' "$TASK_JSON" > "$RUN_DIR/task-create-receipt.json"
+TASK_ID="$(printf '%s' "$TASK_JSON" | jq -r '.task.id // .taskId // .id // empty')"
+if [[ -z "$TASK_ID" ]]; then
+  echo "Task created or outcome unknown, but task ID could not be extracted." >&2
+  echo "Inspect $RUN_DIR/task-create-receipt.json before retrying." >&2
+  exit 5
+fi
+
+printf '%s\n' "$TASK_ID" > "$RUN_DIR/spec-validation-task.id"
+echo "Created Orca Run $RUN_ID and spec-validation Task $TASK_ID."
+echo "Next: ensure Jira/SDD snapshots are available to the worker, then start the supervised worker."
+echo "See adapters/orca/README.md for the next command pattern."

@@ -1,0 +1,10 @@
+defaults:
+  max_attempts_per_phase: 3
+  max_review_cycles: 2
+  backoff_seconds: [10, 30, 90]
+  human_wait_consumes_retry: false
+  unknown_mutation:
+    rule: "Do not repeat as a fresh mutation."
+    recovery: "Use the exact Orca --retry-request ID or inspect the operation first."
+  circuit_breaker:
+    rule: "Respect Orca's configured circuit breaker; do not bypass it with repeated dispatches."
