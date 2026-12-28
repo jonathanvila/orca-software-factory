@@ -5,33 +5,62 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 ISSUE=""
 REPO=""
 OBJECTIVE=""
+SDD=""
+JIRA=""
+
+usage() {
+  cat <<EOF
+Usage: $0 --issue PROJ-123 --repo /path/to/target-repo --objective 'Implement issue' [--sdd PATH] [--jira PATH]
+
+  --repo   Target application repository (git checkout). The factory repository is $ROOT and is not copied into it.
+  --sdd    SDD Markdown file (default: <repo>/specs/<issue>/spec.md)
+  --jira   Jira issue snapshot file (default: <repo>/specs/<issue>/jira-issue.md)
+EOF
+}
 
 while (($#)); do
   case "$1" in
     --issue) ISSUE="${2:?missing issue}"; shift 2 ;;
     --repo) REPO="${2:?missing repo}"; shift 2 ;;
     --objective) OBJECTIVE="${2:?missing objective}"; shift 2 ;;
+    --sdd) SDD="${2:?missing sdd path}"; shift 2 ;;
+    --jira) JIRA="${2:?missing jira path}"; shift 2 ;;
     -h|--help)
-      echo "Usage: $0 --issue PROJ-123 --repo /path/to/repo --objective 'Implement issue'"
+      usage
       exit 0 ;;
-    *) echo "Unknown argument: $1" >&2; exit 2 ;;
+    *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
-[[ -n "$ISSUE" && -n "$REPO" && -n "$OBJECTIVE" ]] || { echo "Missing required arguments" >&2; exit 2; }
+[[ -n "$ISSUE" && -n "$REPO" && -n "$OBJECTIVE" ]] || { echo "Missing required arguments" >&2; usage >&2; exit 2; }
 [[ -d "$REPO/.git" || -f "$REPO/.git" ]] || { echo "Not a git repository: $REPO" >&2; exit 2; }
+REPO="$(cd "$REPO" && pwd)"
+[[ -n "$SDD" ]] || SDD="$REPO/specs/$ISSUE/spec.md"
+[[ -n "$JIRA" ]] || JIRA="$REPO/specs/$ISSUE/jira-issue.md"
+[[ -f "$SDD" ]] || { echo "SDD not found: $SDD (create it in the target repo or pass --sdd)" >&2; exit 2; }
+[[ -f "$JIRA" ]] || { echo "Jira snapshot not found: $JIRA (create it in the target repo or pass --jira)" >&2; exit 2; }
+SDD="$(cd "$(dirname "$SDD")" && pwd)/$(basename "$SDD")"
+JIRA="$(cd "$(dirname "$JIRA")" && pwd)/$(basename "$JIRA")"
 command -v orca-ide >/dev/null || { echo "orca-ide not found" >&2; exit 127; }
 command -v jq >/dev/null || { echo "jq not found" >&2; exit 127; }
+command -v sha256sum >/dev/null || { echo "sha256sum not found" >&2; exit 127; }
 
 RUN_DIR="$ROOT/.factory/runs/$ISSUE"
-mkdir -p "$RUN_DIR"
 if [[ -f "$RUN_DIR/run.json" ]]; then
   echo "Run record already exists at $RUN_DIR/run.json; refusing to create a duplicate."
   echo "Inspect it and use the recovery/resume procedure."
   exit 3
 fi
+mkdir -p "$RUN_DIR/inputs" "$RUN_DIR/outputs"
 
-RUN_HOME="$REPO"
+# Freeze per-run snapshots inside the factory repository so the target repo is never modified.
+SDD_SNAPSHOT="$RUN_DIR/inputs/sdd.md"
+JIRA_SNAPSHOT="$RUN_DIR/inputs/jira-issue.md"
+cp "$SDD" "$SDD_SNAPSHOT"
+cp "$JIRA" "$JIRA_SNAPSHOT"
+SDD_SHA256="$(sha256sum "$SDD_SNAPSHOT" | awk '{print $1}')"
+JIRA_SHA256="$(sha256sum "$JIRA_SNAPSHOT" | awk '{print $1}')"
+
 RUN_JSON="$(orca-ide orchestration run-create --objective "$OBJECTIVE" --json)"
 printf '%s\n' "$RUN_JSON" > "$RUN_DIR/run-create-receipt.json"
 
@@ -44,27 +73,48 @@ if [[ -z "$RUN_ID" ]]; then
   exit 4
 fi
 
-cat > "$RUN_DIR/run.json" <<EOF
-{
-  "issue_key": "$ISSUE",
-  "run_id": "$RUN_ID",
-  "objective": $(jq -Rn --arg s "$OBJECTIVE" '$s'),
-  "repository": $(jq -Rn --arg s "$REPO" '$s'),
-  "runtime": "orca",
-  "runtime_version": "1.4.319",
-  "agent_cli": "opencode2",
-  "state": "SPEC_VALIDATION",
-  "created_at": "$(date -Is)"
-}
-EOF
+jq -n \
+  --arg issue_key "$ISSUE" \
+  --arg run_id "$RUN_ID" \
+  --arg objective "$OBJECTIVE" \
+  --arg repository "$REPO" \
+  --arg factory_root "$ROOT" \
+  --arg sdd_snapshot "$SDD_SNAPSHOT" \
+  --arg sdd_sha256 "$SDD_SHA256" \
+  --arg jira_snapshot "$JIRA_SNAPSHOT" \
+  --arg jira_sha256 "$JIRA_SHA256" \
+  --arg created_at "$(date -Is)" \
+  '{
+    issue_key: $issue_key,
+    run_id: $run_id,
+    objective: $objective,
+    repository: $repository,
+    factory_root: $factory_root,
+    sdd_snapshot: $sdd_snapshot,
+    sdd_sha256: $sdd_sha256,
+    jira_snapshot: $jira_snapshot,
+    jira_sha256: $jira_sha256,
+    runtime: "orca",
+    runtime_version: "1.4.319",
+    agent_cli: "opencode2",
+    state: "SPEC_VALIDATION",
+    created_at: $created_at
+  }' > "$RUN_DIR/run.json"
 
+PROMPT_FILE="$ROOT/factory-spec/agents/spec-validator.md"
+OUTPUT_DIR="$RUN_DIR/outputs"
 TASK_SPEC="$(cat <<EOF
 Role: spec_validator
 Issue: $ISSUE
 Objective: Validate the Jira issue definition and its linked Markdown SDD.
-Repository: $REPO
-Instructions: Read factory-spec/agents/spec-validator.md from the factory repository or supplied prompt bundle. Do not implement. Return PASS, QUESTIONS or FAIL and create validation_report.json and questions.md.
-Required evidence: Jira issue snapshot, SDD snapshot, validation report, requirement and acceptance-criteria traceability.
+Factory repository: $ROOT
+Target repository: $REPO
+Role instructions: $PROMPT_FILE
+Jira snapshot: $JIRA_SNAPSHOT
+SDD snapshot: $SDD_SNAPSHOT
+Output directory: $OUTPUT_DIR
+Instructions: Read the role instructions file above, then validate the Jira snapshot and SDD snapshot. Do not implement code or modify either snapshot. Write validation_report.json and questions.md into the output directory above, not into the target repository. Return PASS, QUESTIONS or FAIL with the required evidence.
+Required evidence: validation report and questions (if any), with requirement and acceptance-criteria traceability.
 EOF
 )"
 TASK_JSON="$(orca-ide orchestration task-create --spec "$TASK_SPEC" --task-title "$ISSUE spec validation" --run "$RUN_ID" --json)"
@@ -77,6 +127,6 @@ if [[ -z "$TASK_ID" ]]; then
 fi
 
 printf '%s\n' "$TASK_ID" > "$RUN_DIR/spec-validation-task.id"
-echo "Created Orca Run $RUN_ID and spec-validation Task $TASK_ID."
-echo "Next: ensure Jira/SDD snapshots are available to the worker, then start the supervised worker."
-echo "See adapters/orca/README.md for the next command pattern."
+echo "Created Orca Run $RUN_ID and spec-validation Task $TASK_ID for target repository $REPO."
+echo "Snapshots frozen in $RUN_DIR/inputs/; worker output directory is $RUN_DIR/outputs/."
+echo "Next: start the supervised validation worker with ./adapters/orca/bin/start-spec-validator $ISSUE"

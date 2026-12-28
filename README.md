@@ -347,13 +347,17 @@ Los modelos locales Ollama también están instalados, pero no se han selecciona
 
 ## 8. SDD — fuente de verdad funcional
 
-Cada issue debe tener un SDD Markdown propio, por ejemplo:
+Cada issue debe tener un SDD Markdown propio **en el repositorio objetivo** (el repositorio de aplicación que la fábrica va a modificar), por ejemplo:
 
 ```text
-specs/
-  PROJ-123/
-    spec.md
+<repositorio-objetivo>/
+  specs/
+    PROJ-123/
+      spec.md          # SDD de la issue
+      jira-issue.md    # snapshot de la issue de Jira (summary, descripción, comentarios, enlaces)
 ```
+
+El SDD y el snapshot de Jira pueden estar en otras rutas y pasarse con `--sdd` y `--jira` al crear el Run; en ese caso no hace falta usar `specs/<ISSUE>/`. El conector de Jira todavía no está implementado, así que en el POC el snapshot se prepara a mano. Al crear el Run, la fábrica copia ambos ficheros a `.factory/runs/<ISSUE>/inputs/` dentro del repositorio de la fábrica para conservar un snapshot inmutable.
 
 El SDD define el problema, el comportamiento esperado, requisitos, criterios de aceptación, restricciones y pruebas. Jira debe enlazarlo.
 
@@ -511,8 +515,8 @@ orca-software-factory/
 - configuración provisional de modelos gratuitos OpenCode;
 - documentación del adaptador Orca;
 - script de preflight;
-- script inicial para crear Run y Task de validación;
-- script para iniciar el worker de validación;
+- script inicial para crear Run y Task de validación, que congela los snapshots de Jira y SDD en `.factory/runs/<ISSUE>/inputs/` y pasa rutas absolutas al worker;
+- script para iniciar el worker de validación sobre el worktree del repositorio objetivo;
 - ejemplo de SDD.
 
 ### Pendiente de implementar o validar
@@ -540,9 +544,9 @@ No se debe interpretar la presencia de un script inicial como prueba de que todo
 - Orca IDE 1.4.319 y CLI `orca-ide`;
 - OpenCode 2.4.5;
 - agente Orca instalado `opencode2`;
-- `git`, `jq` y `python3`;
-- un repositorio de aplicación accesible;
-- un SDD de prueba.
+- `git`, `jq`, `python3` y `sha256sum`;
+- un repositorio de aplicación (repositorio objetivo) accesible;
+- un SDD y un snapshot de la issue de Jira para la issue de prueba (ver 14.5).
 
 Comprobar:
 
@@ -558,51 +562,87 @@ jq --version
 
 La orquestación de Orca puede requerir que la funcionalidad experimental correspondiente esté habilitada en la configuración de Orca.
 
-### 14.2 Preparar configuración
+### 14.2 Modelo de repositorios: fábrica vs. objetivo
+
+Este repositorio (`orca-software-factory`) es la **fábrica**: contiene la definición del proceso, instrucciones de agentes, contratos, políticas, modelos y el adaptador de Orca. No se copia en los repositorios de aplicación.
+
+Cada repositorio de aplicación es un **repositorio objetivo** independiente. La misma fábrica puede usarse con varios repositorios objetivo; el repositorio objetivo se indica en cada ejecución con `--repo`. Durante un Run:
+
+- el estado y los artefactos se guardan en la fábrica, en `.factory/runs/<ISSUE>/`;
+- `run.json` registra la ruta del repositorio objetivo, la ruta de la fábrica, los snapshots y sus hashes;
+- los snapshots de Jira y SDD se copian a `.factory/runs/<ISSUE>/inputs/`;
+- el worker se lanza con el worktree del repositorio objetivo (`--worktree path:<repo-objetivo>`), por lo que lee y modifica el repositorio objetivo, no la fábrica;
+- las instrucciones de rol, snapshots y directorio de salida se pasan al worker por ruta absoluta, porque el worktree del worker no contiene `factory-spec/`.
+
+No copies `factory-spec/` ni `adapters/` en el repositorio objetivo. Las claves de issue usadas en la fábrica deben ser únicas, porque el directorio de ejecución es `.factory/runs/<ISSUE>/`.
+
+### 14.3 Preparar configuración
 
 ```bash
 cp config/factory.env.example config/factory.env
 ```
 
-Editar los valores necesarios. No añadir el fichero real `factory.env` al repositorio.
+Editar los valores necesarios. No añadir el fichero real `factory.env` al repositorio. Los scripts iniciales (`factory-start`, `start-spec-validator`) todavía no cargan `config/factory.env`: sus variables son la configuración prevista para los conectores pendientes de Jira, GitLab y Teams, y `GITLAB_PROJECT_ID` es global (aún no hay configuración por repositorio objetivo). El modelo del worker de validación se elige con la variable de entorno `FACTORY_SPEC_VALIDATOR_MODEL`.
 
 Revisar `factory-spec/models.yaml` y comprobar que los IDs gratuitos siguen apareciendo en `opencode models` en el host donde se lanzarán los workers.
 
-### 14.3 Ejecutar comprobaciones
+### 14.4 Ejecutar comprobaciones
 
 ```bash
 ./scripts/preflight.sh
 ```
 
-### 14.4 Crear el Run inicial
+### 14.5 Preparar snapshots en el repositorio objetivo
+
+Para la primera fase, crear en el repositorio objetivo:
+
+```text
+<repositorio-objetivo>/
+  specs/
+    PROJ-123/
+      spec.md          # SDD basado en factory-spec/sdd/spec-template.md
+      jira-issue.md    # snapshot de la issue de Jira
+```
+
+El snapshot de Jira puede ser una exportación en Markdown con summary, descripción, comentarios y enlaces. Si los ficheros están en otras rutas, pasarlas con `--sdd` y `--jira` al crear el Run. El script no descarga la issue de Jira: el conector todavía no está implementado.
+
+### 14.6 Crear el Run inicial
 
 Desde el directorio del repositorio de la fábrica:
 
 ```bash
 ./adapters/orca/bin/factory-start \
   --issue PROJ-123 \
-  --repo /ruta/al/repositorio-de-la-aplicacion \
-  --objective "Implementar PROJ-123 y preparar un Merge Request"
+  --repo /ruta/al/repositorio-objetivo \
+  --objective "Implementar PROJ-123 y preparar un Merge Request" \
+  [--sdd /ruta/a/spec.md] [--jira /ruta/a/jira-issue.md]
 ```
 
-El script crea el Run y la primera Task. Guarda recibos y metadatos bajo `.factory/runs/PROJ-123/`.
+El script valida el repositorio objetivo y los snapshots, los copia a `.factory/runs/PROJ-123/inputs/` (con hashes SHA-256), crea el Run y la primera Task, y guarda recibos y metadatos bajo `.factory/runs/PROJ-123/` en la fábrica. Se niega a crear un Run duplicado si ya existe `run.json`. El directorio de salida para el worker es `.factory/runs/PROJ-123/outputs/`.
 
-**Importante:** el script no descarga automáticamente la issue de Jira ni copia el SDD al workspace. Para esta primera prueba, prepara manualmente esos artefactos en el repositorio/workspace y asegúrate de que el worker puede leerlos.
-
-### 14.5 Iniciar el worker de validación
+### 14.7 Iniciar el worker de validación
 
 ```bash
 ./adapters/orca/bin/start-spec-validator PROJ-123
 ```
 
-El worker se lanza con `opencode2` y el modelo gratuito configurado por defecto en el script. Se puede cambiar mediante:
+El worker se lanza con `opencode2`, el worktree del repositorio objetivo y el modelo gratuito configurado por defecto en el script. Se puede cambiar mediante:
 
 ```bash
 FACTORY_SPEC_VALIDATOR_MODEL=opencode/deepseek-v4.1-flash-free \
   ./adapters/orca/bin/start-spec-validator PROJ-123
 ```
 
+El worker recibe la ruta absoluta de `factory-spec/agents/spec-validator.md`, de los snapshots y del directorio de salida; debe escribir `validation_report.json` y `questions.md` en `.factory/runs/PROJ-123/outputs/` y no en el repositorio objetivo.
+
 Inspecciona el resultado con los comandos de orchestration de Orca (`worker-list`, `worker-show`, `worker-read`, `task-list`, `inbox`), siguiendo la ayuda de tu versión.
+
+### 14.8 Limitaciones actuales del starter
+
+- Solo está automatizada la primera fase (validación de especificación). El coordinador que ejecuta y reanuda el resto de fases sigue pendiente (ver sección 13).
+- El snapshot de Jira y el SDD se preparan manualmente; no hay conectores de Jira, GitLab ni Teams.
+- El worker se lanza sobre el checkout del repositorio objetivo; los worktrees dedicados para implementación aún no están implementados.
+- La configuración de integraciones es global, no por repositorio objetivo.
 
 ## 15. Decisiones de diseño tomadas
 

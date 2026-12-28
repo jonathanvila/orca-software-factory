@@ -1,14 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 ISSUE="${1:?Usage: start-spec-validator ISSUE-KEY}"
 RUN_DIR="$ROOT/.factory/runs/$ISSUE"
 [[ -f "$RUN_DIR/run.json" && -f "$RUN_DIR/spec-validation-task.id" ]] || { echo "Run/task records not found" >&2; exit 2; }
+
 RUN_ID="$(jq -r '.run_id' "$RUN_DIR/run.json")"
 TASK_ID="$(cat "$RUN_DIR/spec-validation-task.id")"
 REPO="$(jq -r '.repository' "$RUN_DIR/run.json")"
+FACTORY_ROOT="$(jq -r '.factory_root // empty' "$RUN_DIR/run.json")"
+FACTORY_ROOT="${FACTORY_ROOT:-$ROOT}"
 MODEL="${FACTORY_SPEC_VALIDATOR_MODEL:-opencode/hy4-flash-free}"
 
+[[ -d "$REPO" ]] || { echo "Target repository not found: $REPO" >&2; exit 2; }
+[[ -f "$FACTORY_ROOT/factory-spec/agents/spec-validator.md" ]] || { echo "Validator instructions not found under $FACTORY_ROOT/factory-spec/agents/" >&2; exit 2; }
+[[ -f "$RUN_DIR/inputs/jira-issue.md" && -f "$RUN_DIR/inputs/sdd.md" ]] || { echo "Jira/SDD snapshots not found in $RUN_DIR/inputs/" >&2; exit 2; }
+mkdir -p "$RUN_DIR/outputs"
+
+# The worker worktree is the target application repository. Factory definitions stay in
+# the factory repository and are referenced by absolute paths in the Task spec.
 # OpenCode model selection is supported only with an existing worktree and a verified CLI.
 # Start on the existing repository worktree first; create a dedicated worktree for implementation.
 orca-ide orchestration worker-start \
