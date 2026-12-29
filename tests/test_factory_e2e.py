@@ -10,6 +10,7 @@ writing phase artifacts and modifying the implementation worktree.
 import contextlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -193,8 +194,40 @@ if cmd == "worker-show":
                 "dispatchId": did, "taskId": d["taskId"], "state": "failed",
             }})
         qphase = scenario.get("questions_phase")
-        if phase == "spec_validation":
-            if qphase == phase and "Human answers to previous questions" not in spec:
+        if phase == "sdd_drafting":
+            draft = (
+                "# SDD PROJ-123\n\n"
+                "FR-1: app.txt contains feature.\n\n"
+                "## Technical proposal\n\n"
+                "[AI proposal: confirm] Keep the feature implementation in app.txt.\n\n"
+                "![Screenshot](assets/screen.png)\n"
+            )
+            if "## Feedback that must be addressed" in spec:
+                draft += "\nREDRAFTED\n"
+            (odir / "sdd-draft.md").write_text(draft)
+            write_json("drafting.json", {
+                "status": "DRAFTED", "summary": "Drafted the SDD",
+                "artifacts": ["sdd-draft.md", "drafting.json"],
+                "evidence": ["Repository app.txt and the PO SDD were reviewed"],
+                "questions": [], "proposed_sections": ["Technical proposal"],
+                "open_questions": [],
+            })
+        elif phase == "spec_validation":
+            questions_until = scenario.get("questions_until_sdd_contains")
+            frozen_sdd = None
+            for line in spec.splitlines():
+                if line.startswith("Frozen SDD snapshot: "):
+                    frozen_sdd = Path(line.split(": ", 1)[1].strip())
+                    break
+            missing_sdd_clarification = bool(
+                questions_until and (
+                    frozen_sdd is None or not frozen_sdd.is_file()
+                    or questions_until not in frozen_sdd.read_text()
+                )
+            )
+            if missing_sdd_clarification or (
+                qphase == phase and "Human answers to previous questions" not in spec
+            ):
                 write_json("validation_report.json", {
                     "status": "QUESTIONS", "summary": "Need clarification",
                     "artifacts": ["validation_report.json", "questions.md"],
@@ -337,12 +370,16 @@ out({"ok": False, "error": {"code": "invalid_argument", "message": f"unknown orc
 
 
 class MockServer:
-    def __init__(self, fail_notification_times=0):
+    def __init__(self, fail_notification_times=0, jira_attachments=None,
+                 fail_jira_attachment_times=0):
         self.log = []
         self.requests = []
         self.prs = []
         self.mrs = []
         self.fail_notification_times = fail_notification_times
+        self.fail_jira_attachment_times = fail_jira_attachment_times
+        self.jira_attachment_data = {}
+        self.jira_attachment_uploads = []
         self.issues = {
             "1": {
                 "title": "Add feature", "state": "open",
@@ -384,10 +421,24 @@ class MockServer:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def send_bytes(self, code, content, content_type="application/octet-stream"):
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+
             def do_GET(self):
                 parent.requests.append(("GET", self.path, dict(self.headers)))
                 path = urllib.parse.urlsplit(self.path).path
-                if path.startswith("/repos/acme/widgets/issues/") and path.endswith("/comments"):
+                if path.startswith("/secure/attachment/"):
+                    attachment_id = path.split("/")[3] if len(path.split("/")) > 3 else ""
+                    content = parent.jira_attachment_data.get(attachment_id)
+                    if content is None:
+                        self.send_json(404, {"message": "attachment not found"})
+                    else:
+                        self.send_bytes(200, content[0], content[1])
+                elif path.startswith("/repos/acme/widgets/issues/") and path.endswith("/comments"):
                     self.send_json(200, [{
                         "user": {"login": "bob"},
                         "created_at": "2026-01-03T00:00:00Z",
@@ -412,14 +463,26 @@ class MockServer:
 
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length).decode()
+                raw_bytes = self.rfile.read(length)
                 try:
+                    raw = raw_bytes.decode("utf-8")
                     body = json.loads(raw) if raw else {}
                 except Exception:
-                    body = raw
+                    body = raw_bytes
                 parent.requests.append(("POST", self.path, dict(self.headers), body))
                 path = urllib.parse.urlsplit(self.path).path
-                if path == "/repos/acme/widgets/pulls":
+                if path == "/rest/api/2/issue/PROJ-123/attachments":
+                    if parent.fail_jira_attachment_times > 0:
+                        parent.fail_jira_attachment_times -= 1
+                        self.send_json(500, {"error": "simulated Jira attachment failure"})
+                    else:
+                        match = re.search(rb'filename="([^"]+)"', raw_bytes)
+                        filename = match.group(1).decode("utf-8") if match else "approved.md"
+                        parent.jira_attachment_uploads.append((filename, raw_bytes))
+                        self.send_json(200, [{"id": "9001", "filename": filename}])
+                elif path == "/rest/api/2/issue/PROJ-123/comment":
+                    self.send_json(201, {"id": "7001"})
+                elif path == "/repos/acme/widgets/pulls":
                     num = len(parent.prs) + 1
                     pr = {
                         "number": num,
@@ -459,6 +522,26 @@ class MockServer:
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
+        for index, item in enumerate(jira_attachments or [], start=1):
+            attachment_id = str(item.get("id") or index)
+            filename = str(item.get("filename") or f"attachment-{index}.bin")
+            mime_type = str(item.get("mime_type") or item.get("mimeType") or "application/octet-stream")
+            content = item.get("content", b"")
+            if isinstance(content, str):
+                content = content.encode("utf-8")
+            self.jira_attachment_data[attachment_id] = (content, mime_type)
+            self.jira_issue["fields"]["attachment"].append({
+                "id": attachment_id,
+                "filename": filename,
+                "mimeType": mime_type,
+                "size": len(content),
+                "created": item.get("created") or f"2026-01-01T00:00:{index:02d}.000+0000",
+                "author": {"displayName": item.get("author") or "Product Owner"},
+                "content": (
+                    f"http://127.0.0.1:{self.port}/secure/attachment/"
+                    f"{urllib.parse.quote(attachment_id)}/{urllib.parse.quote(filename)}"
+                ),
+            })
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def close(self):
@@ -494,8 +577,13 @@ def wait_for(predicate, timeout=10, interval=0.05, description="condition"):
 
 @contextlib.contextmanager
 def scenario_env(name, scenario=None, config_extra=None, origin_url="https://github.com/acme/widgets.git",
-                 issue="1", fail_notification_times=0, sdd_rel="docs/specs/001-feature.md"):
-    server = MockServer(fail_notification_times=fail_notification_times)
+                 issue="1", fail_notification_times=0, sdd_rel="docs/specs/001-feature.md",
+                 jira_attachments=None, fail_jira_attachment_times=0):
+    server = MockServer(
+        fail_notification_times=fail_notification_times,
+        jira_attachments=jira_attachments,
+        fail_jira_attachment_times=fail_jira_attachment_times,
+    )
     base = Path(tempfile.mkdtemp(prefix=f"factory-{name}-", dir="/tmp/opencode"))
     try:
         factory = base / "factory"
@@ -506,7 +594,8 @@ def scenario_env(name, scenario=None, config_extra=None, origin_url="https://git
                     "adapters/orca/bin/start-spec-validator"]:
             (factory / rel).chmod(0o755)
         for rel in ["scripts/factory_coordinator.py", "scripts/publish_scm.py",
-                    "scripts/fetch_issue.py", "scripts/find_sdd.py", "scripts/notify.py"]:
+                    "scripts/fetch_issue.py", "scripts/find_sdd.py", "scripts/jira_sdd.py",
+                    "scripts/notify.py"]:
             (factory / rel).chmod(0o755)
         bin_dir = base / "bin"
         bin_dir.mkdir()
@@ -547,9 +636,10 @@ def scenario_env(name, scenario=None, config_extra=None, origin_url="https://git
         run_cmd(["git", "init", "-q", "-b", "main", str(target)], cwd=base, env=os.environ)
         run_cmd(["git", "-C", str(target), "remote", "add", "origin", origin_url],
                 cwd=base, env=os.environ)
-        sdd_path = target / sdd_rel
-        sdd_path.parent.mkdir(parents=True, exist_ok=True)
-        sdd_path.write_text("# Spec 001\n\nFR-1: app.txt contains feature.\n")
+        sdd_path = target / sdd_rel if sdd_rel else None
+        if sdd_path:
+            sdd_path.parent.mkdir(parents=True, exist_ok=True)
+            sdd_path.write_text("# Spec 001\n\nFR-1: app.txt contains feature.\n")
         (target / "app.txt").write_text("base\n")
         (target / "tests").mkdir()
         (target / "tests/test_app.py").write_text(
@@ -651,6 +741,7 @@ def test_happy_path():
         assert st["pending_gate"]["phase"] == "planning"
         run_json = _load_json(c["run_dir"] / "run.json")
         assert run_json["objective"] == "Deliver #1: Add feature"
+        assert st["phases"]["sdd_drafting"]["status"] == "SKIPPED"
         assert st["phases"]["spec_validation"]["status"] == "COMPLETED"
         assert st["phases"]["feasibility"]["status"] == "COMPLETED"
 
@@ -997,6 +1088,234 @@ def test_jira_issue_to_github_pr():
         assert auth and auth[0][2].get("Authorization") == "Bearer test-jira-token"
 
 
+def _jira_attachment(attachment_id, filename, content, mime_type, created):
+    return {
+        "id": str(attachment_id),
+        "filename": filename,
+        "content": content,
+        "mime_type": mime_type,
+        "created": created,
+        "author": "Product Owner",
+    }
+
+
+def _approve_initial_sdd(c):
+    source = c["target"] / "specs" / c["issue"] / "spec.md"
+    content = source.read_text()
+    assert "[AI proposal: confirm]" in content
+    source.write_text(content.replace(
+        "[AI proposal: confirm] Keep the feature implementation in app.txt.",
+        "Confirmed: keep the feature implementation in app.txt.",
+    ))
+    return source
+
+
+def test_jira_attachment_sdd_flow():
+    screen = b"\x89PNG\r\nscreen-bytes"
+    attachments = [
+        _jira_attachment(
+            "101", "SDD.md", "Older PO requirements", "text/markdown",
+            "2026-01-01T00:00:00.000+0000",
+        ),
+        _jira_attachment(
+            "102", "SDD.md", "Newer PO requirements and success criteria", "text/markdown",
+            "2026-02-01T00:00:00.000+0000",
+        ),
+        _jira_attachment(
+            "103", "screen.png", screen, "image/png",
+            "2026-02-01T00:01:00.000+0000",
+        ),
+        _jira_attachment(
+            "104", "notes.txt", "ignore me", "text/plain",
+            "2026-02-01T00:02:00.000+0000",
+        ),
+    ]
+    with scenario_env(
+        "jira-attachment", issue="PROJ-123", sdd_rel=None, jira_attachments=attachments,
+    ) as c:
+        out = start(c)
+        assert "WAITING_FOR_HUMAN (sdd_drafting / approval)" in out.stdout, out.stdout
+        run_json = _load_json(c["run_dir"] / "run.json")
+        assert run_json["sdd_mode"] == "jira_attachment"
+        assert run_json["sdd_sha256"] is None
+        assert run_json["sdd_approved_at"] is None
+        assert run_json["po_sdd_snapshot"] == str(c["run_dir"] / "inputs/po-sdd.md")
+        assert run_json["po_sdd_sha256"]
+        assert (c["run_dir"] / "inputs/po-sdd.md").read_text() == \
+            "Newer PO requirements and success criteria"
+        assert (c["target"] / "specs/PROJ-123/spec.md").read_text() == \
+            (c["run_dir"] / "outputs/sdd_drafting/sdd-draft.md").read_text()
+        assert (c["target"] / "specs/PROJ-123/assets/screen.png").read_bytes() == screen
+        assert (c["run_dir"] / "inputs/assets/screen.png").read_bytes() == screen
+        downloaded_paths = [
+            request[1] for request in c["server"].requests
+            if request[0] == "GET" and request[1].startswith("/secure/attachment/")
+        ]
+        assert any("/102/" in path for path in downloaded_paths)
+        assert any("/103/" in path for path in downloaded_paths)
+        assert not any("/104/" in path for path in downloaded_paths)
+        assert not (c["run_dir"] / "inputs/sdd.md").exists()
+
+        failed = resume(c, "--approve", check=False)
+        assert failed.returncode == 2, (failed.stdout, failed.stderr)
+        assert "[AI proposal: confirm]" in failed.stderr
+        assert state(c)["pending_gate"]["phase"] == "sdd_drafting"
+        assert not [
+            request for request in c["server"].requests
+            if request[0] == "POST" and request[1].startswith("/rest/api/2/issue/PROJ-123/")
+        ]
+
+        approved_source = _approve_initial_sdd(c)
+        approved_content = approved_source.read_text()
+        out = resume(c, "--approve")
+        assert "WAITING_FOR_HUMAN (planning / approval)" in out.stdout, out.stdout
+        run_json = _load_json(c["run_dir"] / "run.json")
+        assert run_json["sdd_sha256"]
+        assert run_json["sdd_approved_at"]
+        assert (c["run_dir"] / "inputs/sdd.md").read_text() == approved_content
+        st = state(c)
+        assert st["phases"]["sdd_drafting"]["status"] == "APPROVED"
+        assert st["sdd_writeback"]["status"] == "succeeded"
+        attachment_posts = [
+            request for request in c["server"].requests
+            if request[0] == "POST" and request[1] == "/rest/api/2/issue/PROJ-123/attachments"
+        ]
+        comment_posts = [
+            request for request in c["server"].requests
+            if request[0] == "POST" and request[1] == "/rest/api/2/issue/PROJ-123/comment"
+        ]
+        assert len(attachment_posts) == 1
+        assert len(comment_posts) == 1
+        headers = {key.lower(): value for key, value in attachment_posts[0][2].items()}
+        assert headers.get("x-atlassian-token") == "no-check"
+        assert b"PROJ-123-SDD-approved-" in attachment_posts[0][3]
+        assert b"SHA-256:" in comment_posts[0][3]["body"].encode()
+
+        out = resume(c, "--approve")
+        assert "WAITING_FOR_HUMAN (mr_creation / approval)" in out.stdout, out.stdout
+        out = resume(c, "--approve")
+        assert "Status: COMPLETED" in out.stdout, out.stdout
+        branch = state(c)["implementation"]["branch"]
+        branch_sdd = run_cmd(
+            ["git", "--git-dir", str(c["bare"]), "show",
+             f"{branch}:specs/PROJ-123/spec.md"],
+            cwd=c["base"], env=os.environ,
+        ).stdout
+        assert branch_sdd == approved_content
+        asset = subprocess.run(
+            ["git", "--git-dir", str(c["bare"]), "show",
+             f"{branch}:specs/PROJ-123/assets/screen.png"],
+            cwd=c["base"], env=os.environ, capture_output=True, check=True,
+        )
+        assert asset.stdout == screen
+
+
+def test_jira_multiple_md_attachments_requires_choice():
+    attachments = [
+        _jira_attachment("201", "First.md", "First PO SDD", "text/markdown", "2026-01-01"),
+        _jira_attachment("202", "Second.markdown", "Second PO SDD", "text/markdown", "2026-01-02"),
+    ]
+    with scenario_env(
+        "jira-multiple-sdd", issue="PROJ-123", sdd_rel=None, jira_attachments=attachments,
+    ) as c:
+        failed = start(c, check=False)
+        assert failed.returncode == 2, (failed.stdout, failed.stderr)
+        assert "First.md" in failed.stderr and "Second.markdown" in failed.stderr
+        assert "--sdd-attachment NAME" in failed.stderr
+        assert not (c["run_dir"] / "run.json").exists()
+
+        out = start(c, "--sdd-attachment", "second.MARKDOWN")
+        assert "WAITING_FOR_HUMAN (sdd_drafting / approval)" in out.stdout, out.stdout
+        assert (c["run_dir"] / "inputs/po-sdd.md").read_text() == "Second PO SDD"
+
+
+def test_jira_without_sdd_attachment_fails():
+    with scenario_env("jira-no-sdd", issue="PROJ-123", sdd_rel=None) as c:
+        failed = start(c, check=False)
+        assert failed.returncode == 1, (failed.stdout, failed.stderr)
+        assert "No Markdown SDD attached to PROJ-123" in failed.stderr
+        assert "attach one in Jira or pass --sdd PATH" in failed.stderr
+        assert not (c["run_dir"] / "run.json").exists()
+
+
+def test_sdd_draft_reject_redrafts():
+    attachments = [
+        _jira_attachment("301", "SDD.md", "PO business requirements", "text/markdown", "2026-01-01"),
+    ]
+    with scenario_env(
+        "sdd-redraft", issue="PROJ-123", sdd_rel=None, jira_attachments=attachments,
+    ) as c:
+        start(c)
+        out = resume(c, "--reject", "--answer", "Add error handling")
+        assert "WAITING_FOR_HUMAN (sdd_drafting / approval)" in out.stdout, out.stdout
+        st = state(c)
+        assert len(st["phases"]["sdd_drafting"]["attempts"]) == 2
+        latest = st["phases"]["sdd_drafting"]["attempts"][-1]
+        task_spec = Path(latest["task_spec_path"]).read_text()
+        assert "Add error handling" in task_spec
+        assert "## Feedback that must be addressed" in task_spec
+        source = c["target"] / "specs/PROJ-123/spec.md"
+        assert "REDRAFTED" in source.read_text()
+        backup = c["run_dir"] / "outputs/history/sdd_drafting/repo-version-before-attempt-2.md"
+        assert backup.is_file()
+
+
+def test_reopen_sdd_after_validation_questions():
+    attachments = [
+        _jira_attachment("401", "SDD.md", "PO requirements and success criteria", "text/markdown", "2026-01-01"),
+    ]
+    with scenario_env(
+        "sdd-reopen", scenario={"questions_until_sdd_contains": "CLARIFIED"},
+        issue="PROJ-123", sdd_rel=None, jira_attachments=attachments,
+    ) as c:
+        start(c)
+        _approve_initial_sdd(c)
+        out = resume(c, "--approve")
+        assert "WAITING_FOR_HUMAN (spec_validation / questions)" in out.stdout, out.stdout
+        assert state(c)["phases"]["spec_validation"]["status"] == "WAITING_FOR_HUMAN"
+
+        out = resume(c, "--reopen-sdd")
+        assert "WAITING_FOR_HUMAN (sdd_drafting / approval)" in out.stdout, out.stdout
+        run_json = _load_json(c["run_dir"] / "run.json")
+        assert run_json["sdd_sha256"] is None
+        assert state(c)["current_phase"] == "sdd_drafting"
+
+        source = c["target"] / "specs/PROJ-123/spec.md"
+        source.write_text(source.read_text() + "\nCLARIFIED\n")
+        out = resume(c, "--approve")
+        assert "WAITING_FOR_HUMAN (planning / approval)" in out.stdout, out.stdout
+        st = state(c)
+        assert st["phases"]["spec_validation"]["human_answers"] == []
+        attachments_posts = [
+            request for request in c["server"].requests
+            if request[0] == "POST" and request[1] == "/rest/api/2/issue/PROJ-123/attachments"
+        ]
+        assert len(attachments_posts) == 2
+        assert attachments_posts[0][3] != attachments_posts[1][3]
+
+    with scenario_env("reopen-local") as c:
+        start(c)
+        failed = resume(c, "--reopen-sdd", check=False)
+        assert failed.returncode == 2, (failed.stdout, failed.stderr)
+        assert "--reopen-sdd is only available" in failed.stderr
+
+
+def test_jira_writeback_failure_does_not_block():
+    attachments = [
+        _jira_attachment("501", "SDD.md", "PO requirements", "text/markdown", "2026-01-01"),
+    ]
+    with scenario_env(
+        "jira-writeback-failure", issue="PROJ-123", sdd_rel=None,
+        jira_attachments=attachments, fail_jira_attachment_times=1,
+    ) as c:
+        start(c)
+        _approve_initial_sdd(c)
+        out = resume(c, "--approve")
+        assert "WAITING_FOR_HUMAN (planning / approval)" in out.stdout, out.stdout
+        st = state(c)
+        assert st["sdd_writeback"]["status"] == "failed"
+
+
 def test_sdd_change_blocks_implementation():
     with scenario_env("sdd-change") as c:
         start(c)
@@ -1132,6 +1451,12 @@ def main():
         test_telegram_notification_payload,
         test_gitlab_merge_request,
         test_jira_issue_to_github_pr,
+        test_jira_attachment_sdd_flow,
+        test_jira_multiple_md_attachments_requires_choice,
+        test_jira_without_sdd_attachment_fails,
+        test_sdd_draft_reject_redrafts,
+        test_reopen_sdd_after_validation_questions,
+        test_jira_writeback_failure_does_not_block,
         test_sdd_change_blocks_implementation,
         test_empty_diff_is_rejected,
         test_prepare_only_then_resume,

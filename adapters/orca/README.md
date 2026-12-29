@@ -23,19 +23,29 @@ Example:
 
 `--objective` is optional (defaults to the issue reference/title), as are `--tracker` and `--sdd`.
 
+## Product Owner SDD intake
+
+A Product Owner can create a Jira issue and attach a Markdown SDD with screenshots without repository access. If the developer runs `factory-start --workdir <clone> --issue PROJ-123` and no local SDD is supplied or discovered, the factory imports the latest Jira `.md` or `.markdown` attachment and all image attachments. Use `--sdd-attachment NAME` to select a filename when there are several distinct Markdown attachments.
+
+The `sdd_author` agent drafts the full SDD in `specs/PROJ-123/spec.md`, preserving the Product Owner's business content and marking every proposed technical statement with `[AI proposal: confirm]`. The developer must amend the draft, confirm or edit every marker and remove them all before approval. Approval freezes the SDD and screenshots, attaches the approved SDD back to Jira and continues validation. The approved SDD and screenshots are committed in the implementation branch for the factory's MR/PR.
+
+An explicit `--sdd PATH` or a discovered local SDD keeps local mode: the `sdd_drafting` phase is `SKIPPED` and validation starts immediately. `JIRA_SDD_WRITEBACK` defaults to `true`; the Jira service account needs permission to add attachments and comments. Set `JIRA_SDD_WRITEBACK=false` to disable write-back.
+
 ## One-command end-to-end flow
 
 `factory-start` is the single entry point for the complete workflow:
 
 1. loads `config/factory.env` (or `FACTORY_ENV_FILE`);
 2. resolves `origin` from the working folder and derives provider, host, repository path and run namespace (`<host>__<path-with-__>`);
-3. locates the SDD (`--sdd` override, or conventional paths via `scripts/find_sdd.py`);
-4. fetches the issue via `scripts/fetch_issue.py` and freezes provider-neutral snapshots (`issue.json`, `issue.md`) plus `sdd.md` and hashes in `.factory/runs/<repo-id>/<issue>/inputs/`;
-5. creates an Orca Run and `run.json`, initializes `state.json` and refuses to create a duplicate Run if `run.json` already exists;
-6. launches `scripts/factory_coordinator.py` (exec'd so signals release its lock cleanly).
+3. locates the SDD (`--sdd` override, or conventional paths via `scripts/find_sdd.py`); when none exists for a Jira issue, attachment mode is selected;
+4. fetches the issue via `scripts/fetch_issue.py`; in attachment mode, imports the Jira SDD and images with `scripts/jira_sdd.py`;
+5. freezes the issue snapshots and, in local mode, the SDD snapshot/hash in `.factory/runs/<repo-id>/<issue>/inputs/`;
+6. creates an Orca Run and `run.json`, initialises `state.json` and refuses to create a duplicate Run if `run.json` already exists;
+7. launches `scripts/factory_coordinator.py` (exec'd so signals release its lock cleanly).
 
 The coordinator drives every phase, pausing for human gates and resuming later:
 
+- `sdd_drafting` in Jira attachment mode: drafts a full SDD in the target repository and waits for developer approval; skipped for local SDDs;
 - `spec_validation`, `feasibility`, `planning` (human approval of the plan and hash before implementation);
 - `implementation` in a dedicated Orca worktree/branch created with `orca-ide worktree create --repo path:<repo> --name ... --branch ... --setup skip --no-parent`, with coordinator-captured commits and diff;
 - `testing` by a deterministic runner using the approved plan's allowlisted `test_commands` (shell metacharacters rejected; failures loop back to implementation);
@@ -45,7 +55,7 @@ The coordinator drives every phase, pausing for human gates and resuming later:
 
 For each worker phase the coordinator creates an Orca Task (`task-create --spec-file ...`), launches a worker (`worker-start --task ... --run ... --agent ... --model ... --worktree path:...`), polls `worker-show` / `task-list`, validates output contracts and evidence, and persists attempts/receipts. On restart it discovers existing Tasks/dispatches by deterministic title and adopts them instead of duplicating work.
 
-`factory-start --no-worker` only freezes snapshots and initializes the Run/state without running the coordinator.
+`factory-start --no-worker` only freezes snapshots and initialises the Run/state without running the coordinator.
 
 Use `factory-resume` (or the backward-compatible `start-spec-validator` alias) to continue:
 
@@ -62,13 +72,15 @@ Use `factory-resume` (or the backward-compatible `start-spec-validator` alias) t
 
 Without flags, `factory-resume` resumes an interrupted run or picks up a gate already resolved directly in Orca. A pending gate can be listed/viewed with Orca's orchestration commands.
 
+Before implementation in Jira attachment mode, reopen the SDD for amendment and approval with `factory-resume --reopen-sdd`. This clears downstream validation/planning results. Jira write-back is best-effort and can be disabled with `JIRA_SDD_WRITEBACK=false`.
+
 Run status: `python3 scripts/factory_coordinator.py status --run-dir .factory/runs/<repo-id>/<issue>`.
 
-Run artifacts include `run.json`, `state.json`, `events.jsonl`, `inputs/`, `outputs/<phase>/`, `outputs/history/`, `tasks/`, `receipts/` and `approved/`. Tokens and webhook URLs are never written to artifacts or passed in command-line arguments (push auth uses git config environment variables).
+Run artefacts include `run.json`, `state.json`, `events.jsonl`, `inputs/`, `outputs/<phase>/`, `outputs/history/`, `tasks/`, `receipts/` and `approved/`. Tokens and webhook URLs are never written to artefacts or passed in command-line arguments (push auth uses git config environment variables).
 
 ## Dashboard
 
-`adapters/orca/bin/factory-dashboard` (backed by `scripts/factory_dashboard.py`) serves a read-only local web UI with the live progress of factory runs. It reads run artifacts (`run.json`, `state.json`, `events.jsonl`, `inputs/`, `outputs/`, `tasks/`, `receipts/`, `approved/`) and, best-effort, queries `orca-ide orchestration task-list` / `worker-list` for the Orca Run id.
+`adapters/orca/bin/factory-dashboard` (backed by `scripts/factory_dashboard.py`) serves a read-only local web UI with the live progress of factory runs. It reads run artefacts (`run.json`, `state.json`, `events.jsonl`, `inputs/`, `outputs/`, `tasks/`, `receipts/`, `approved/`) and, best-effort, queries `orca-ide orchestration task-list` / `worker-list` for the Orca Run id.
 
 Usage:
 
@@ -81,9 +93,9 @@ Usage:
 
 Options: `--run-dir`, `--workdir`/`--issue`, `--host`, `--port` (default 8765; `--port 0` picks a free port), `--open`, `--verbose`. When `orca-ide` is on PATH and the `ORCA_TERMINAL_HANDLE` environment variable is set, `--open` (the default in that case) opens the dashboard in a tab of Orca's embedded browser via `orca-ide browser tab create`.
 
-The UI shows global status and progress %, the phase pipeline with per-phase status/attempts/reports (summary, findings, questions, artifact links), the active attempt with its Orca task/dispatch, Orca workers and task states, artifacts, the events timeline, and the copyable `factory-resume` commands for pending human gates (approve/reject/answer/answer-file/retry).
+The UI shows global status and progress %, the phase pipeline with per-phase status/attempts/reports (summary, findings, questions, artefact links), the active attempt with its Orca task/dispatch, Orca workers and task states, artefacts, the events timeline, and the copyable `factory-resume` commands for pending human gates (approve/reject/answer/answer-file/retry).
 
-Endpoints: `/` (UI), `/api/runs`, `/api/state?run=<id>`, `/api/artifact?run=<id>&rel=<ruta>`, `/api/health`.
+Endpoints: `/` (UI), `/api/runs`, `/api/state?run=<id>`, `/api/artifact?run=<id>&rel=<path>`, `/api/health`.
 
 Focused tests: `python3 tests/test_factory_dashboard.py`.
 

@@ -1,11 +1,12 @@
 workflow:
   id: issue-to-mr
-  version: 0.2.0
+  version: 0.3.0
   description: Issue (Jira or GitHub Issues) plus approved SDD to reviewed GitLab MR / GitHub PR and notification (Teams or Google Chat).
   runtime_contract: factory-spec/contracts/workflow-step.schema.json
   source_of_truth:
     issue_snapshot: required
-    sdd_snapshot: required
+    po_sdd_snapshot: required_for_jira_attachment_mode
+    sdd_snapshot: required_after_sdd_approval
     approved_plan_snapshot: required_before_implementation
 
 defaults:
@@ -16,6 +17,16 @@ defaults:
   require_human_approval_before_mr: true
 
 phases:
+  - id: sdd_drafting
+    agent: sdd_author
+    inputs: [issue_snapshot, po_sdd_attachment, screenshots, sdd_template, repository]
+    outputs: [sdd-draft.md, drafting.json]
+    success: DRAFTED
+    failure: BLOCKED
+    requires_human_approval: true
+    skip_when: "local SDD"
+    next: spec_validation
+
   - id: spec_validation
     agent: spec_validator
     outputs: [validation_report.json, questions.md]

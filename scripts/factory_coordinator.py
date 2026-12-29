@@ -29,8 +29,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import publish_scm  # noqa: E402
+import jira_sdd  # noqa: E402
 
 PHASE_ORDER = [
+    "sdd_drafting",
     "spec_validation",
     "feasibility",
     "planning",
@@ -42,6 +44,7 @@ PHASE_ORDER = [
 ]
 
 PHASE_MODEL_ROLE = {
+    "sdd_drafting": "architect",
     "spec_validation": "spec_validator",
     "feasibility": "architect",
     "planning": "architect",
@@ -50,6 +53,7 @@ PHASE_MODEL_ROLE = {
 }
 
 PHASE_TIMEOUT_MINUTES = {
+    "sdd_drafting": 30,
     "spec_validation": 10,
     "feasibility": 30,
     "planning": 45,
@@ -93,6 +97,22 @@ def atomic_write(path, content):
     fd, temp_path = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", text=True)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(temp_path, path)
+    except Exception:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_bytes(path, content):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "wb") as handle:
             handle.write(content)
         os.replace(temp_path, path)
     except Exception:
@@ -280,21 +300,25 @@ class Factory:
     def _load_state(self):
         if self.state_path.is_file():
             return read_json(self.state_path)
+        attachment_mode = self.run.get("sdd_mode") == "jira_attachment"
+        phases = {
+            phase: {
+                "status": "pending",
+                "attempts": [],
+                "active_attempt": None,
+                "failures": 0,
+                "human_answers": [],
+            }
+            for phase in PHASE_ORDER
+        }
+        if not attachment_mode:
+            phases["sdd_drafting"]["status"] = "SKIPPED"
         return {
             "version": 1,
             "status": "IN_PROGRESS",
-            "current_phase": "spec_validation",
+            "current_phase": "sdd_drafting" if attachment_mode else "spec_validation",
             "phase_order": list(PHASE_ORDER),
-            "phases": {
-                phase: {
-                    "status": "pending",
-                    "attempts": [],
-                    "active_attempt": None,
-                    "failures": 0,
-                    "human_answers": [],
-                }
-                for phase in PHASE_ORDER
-            },
+            "phases": phases,
             "review_cycles": 0,
             "implementation": {},
             "pending_gate": None,
@@ -408,14 +432,19 @@ class Factory:
 
     def ensure_sdd_unchanged(self):
         run = self.run
+        if run.get("sdd_sha256") is None:
+            return
         source = run.get("sdd_source")
         if not source or not os.path.isfile(source):
             return
         current = sha256_file(source)
         if current != run.get("sdd_sha256"):
+            reopen_hint = ""
+            if run.get("sdd_mode") == "jira_attachment":
+                reopen_hint = " Use factory-resume --reopen-sdd to amend and re-approve the SDD."
             raise CoordinatorError(
                 "The SDD source changed since the run started; frozen snapshot is no longer valid. "
-                "Start a new run after reconciling the SDD."
+                f"Start a new run after reconciling the SDD.{reopen_hint}"
             )
 
     # ---------- Orca workspaces / worktrees ----------
@@ -599,6 +628,64 @@ class Factory:
                 return gate
         return None
 
+    def sdd_drafting_gate_question(self):
+        source = self.run.get("sdd_source")
+        assets = Path(source).parent / "assets"
+        return (
+            f"Review and amend {source} (screenshots in {assets}). Confirm or edit every "
+            "[AI proposal: confirm] marker and remove it, then approve; or reject with a "
+            "reason to request an AI redraft."
+        )
+
+    def _validate_sdd_source_for_approval(self):
+        source = Path(str(self.run.get("sdd_source") or ""))
+        if not source.is_file():
+            raise CoordinatorError(f"Cannot approve the SDD: file {source} does not exist.")
+        content = source.read_bytes()
+        if not content.strip():
+            raise CoordinatorError(f"Cannot approve the SDD: file {source} is empty.")
+        marker_count = content.count(b"[AI proposal: confirm]")
+        if marker_count:
+            raise CoordinatorError(
+                f"Cannot approve {source}: {marker_count} [AI proposal: confirm] marker(s) remain. "
+                "Confirm or remove every marker before approving."
+            )
+        return content
+
+    def _writeback_approved_sdd(self, digest):
+        if self.run.get("sdd_mode") != "jira_attachment" or \
+                self.run.get("issue_tracker") != "jira":
+            return
+        if os.environ.get("JIRA_SDD_WRITEBACK", "true").strip().lower() in ("false", "0", "no"):
+            return
+        previous = self.state.get("sdd_writeback") or {}
+        if previous.get("status") == "succeeded" and previous.get("sha256") == digest:
+            return
+        try:
+            result = jira_sdd.publish_approved_sdd(
+                self.run.get("issue_key") or self.run.get("issue_ref"),
+                self.run_dir / "inputs" / "sdd.md",
+            )
+        except Exception as exc:
+            record = {"status": "failed", "error": str(exc)[:600], "at": now_iso()}
+            self.state["sdd_writeback"] = record
+            self.save_state()
+            self.event("sdd_writeback_failed", error=record["error"])
+            self.emit(f"Warning: Jira SDD writeback failed: {record['error']}")
+            return
+        record = {
+            "status": "succeeded",
+            "sha256": digest,
+            "attachment_id": result.get("attachment_id"),
+            "filename": result.get("filename"),
+            "comment_id": result.get("comment_id"),
+            "at": now_iso(),
+        }
+        self.state["sdd_writeback"] = record
+        self.save_state()
+        self.event("sdd_writeback_succeeded", sha256=digest, attachment_id=record["attachment_id"])
+        self.emit(f"Approved SDD attached to Jira as {record['filename']}")
+
     def resolve_human_gate(self, decision=None, resolution=None, retry_after_block=False):
         pending = self.state.get("pending_gate")
         if not pending:
@@ -619,6 +706,22 @@ class Factory:
                 "A human gate is pending. Provide --approve, --reject, or --answer/--answer-file, "
                 "or resolve the gate in Orca and run factory-resume again."
             )
+
+        kind = pending.get("kind")
+        phase = pending.get("phase")
+        approved_sdd_content = None
+        if kind == "approval" and phase == "sdd_drafting":
+            effective_decision = decision
+            if effective_decision is None:
+                text_lower = resolution.strip().lower()
+                if text_lower in ("approve", "approved", "yes", "ok", "lgtm", "accept", "accepted") or \
+                        text_lower.startswith(("approve", "yes")):
+                    effective_decision = "approve"
+                elif text_lower in ("reject", "rejected", "no", "deny", "denied") or \
+                        text_lower.startswith(("reject", "no", "deny")):
+                    effective_decision = "reject"
+            if effective_decision == "approve":
+                approved_sdd_content = self._validate_sdd_source_for_approval()
 
         if gate_id and not (orca_status in ("resolved", "completed", "approved", "answered") and orca_resolution):
             try:
@@ -662,6 +765,50 @@ class Factory:
                 "decided_at": resolved_at,
             }
             self.state["human_decisions"].append(decision_record)
+            if phase == "sdd_drafting":
+                phase_state = self.state["phases"].setdefault(
+                    phase, {"attempts": [], "human_answers": [], "failures": 0}
+                )
+                if decision != "approve":
+                    phase_state["status"] = "pending"
+                    phase_state["failures"] = 0
+                    phase_state["active_attempt"] = None
+                    phase_state["pending_feedback"] = resolved_text
+                    self.state["pending_gate"] = None
+                    self.state["current_phase"] = "sdd_drafting"
+                    self.state["status"] = "IN_PROGRESS"
+                    self.save_state()
+                    self.event("sdd_draft_rejected", feedback=resolved_text[:500])
+                    self.emit("SDD draft rejected; requesting an AI redraft")
+                    return True
+
+                content = approved_sdd_content
+                if content is None:
+                    content = self._validate_sdd_source_for_approval()
+                snapshot = self.run_dir / "inputs" / "sdd.md"
+                atomic_write_bytes(snapshot, content)
+                source_assets = Path(self.run["sdd_source"]).parent / "assets"
+                input_assets = self.run_dir / "inputs" / "assets"
+                if input_assets.exists():
+                    shutil.rmtree(input_assets)
+                if source_assets.is_dir():
+                    shutil.copytree(source_assets, input_assets)
+                digest = sha256_bytes(content)
+                run = read_json(self.run_dir / "run.json")
+                run["sdd_sha256"] = digest
+                run["sdd_approved_at"] = resolved_at
+                atomic_write_json(self.run_dir / "run.json", run)
+                self.run = run
+                phase_state["status"] = "APPROVED"
+                phase_state["pending_feedback"] = None
+                self.state["pending_gate"] = None
+                self.state["status"] = "IN_PROGRESS"
+                self.state["current_phase"] = "spec_validation"
+                self.save_state()
+                self.event("sdd_approved", sha256=digest)
+                self.emit(f"SDD approved (sha256 {digest[:12]}); moving to spec_validation")
+                self._writeback_approved_sdd(digest)
+                return True
             if phase == "planning":
                 if decision != "approve":
                     pending["resolved_at"] = resolved_at
@@ -759,6 +906,86 @@ class Factory:
         return True
 
     # ---------- phase output helpers ----------
+    def reopen_sdd(self):
+        current_phase = self.state.get("current_phase")
+        if self.run.get("sdd_mode") != "jira_attachment":
+            raise CoordinatorError("--reopen-sdd is only available for Jira-attachment SDD runs.")
+        if current_phase not in {"spec_validation", "feasibility", "planning"}:
+            raise CoordinatorError(
+                f"--reopen-sdd is not allowed while the current phase is {current_phase!r}."
+            )
+        phases = self.state.get("phases") or {}
+        implementation = phases.get("implementation") or {}
+        if implementation.get("attempts"):
+            raise CoordinatorError("--reopen-sdd is not allowed after implementation has started.")
+
+        pending = self.state.get("pending_gate") or {}
+        gate_id = pending.get("id")
+        if gate_id:
+            try:
+                rc, data, result, raw, err = self.orca_json([
+                    "gate-resolve", "--id", gate_id,
+                    "--resolution", "reopened for SDD amendment", "--json",
+                ], check=False)
+                if rc == 0:
+                    self.write_receipt("gate-resolve-reopen-sdd.json", data if data is not None else raw)
+            except Exception:
+                pass
+
+        reopened_at = now_iso()
+        self.state.setdefault("human_decisions", []).append({
+            "phase": current_phase,
+            "kind": "reopen_sdd",
+            "gate_id": gate_id,
+            "decision": "reopen",
+            "resolution": "reopened for SDD amendment",
+            "decided_at": reopened_at,
+        })
+        self.state["pending_gate"] = None
+        for phase in ("spec_validation", "feasibility", "planning"):
+            phase_state = self.state.setdefault("phases", {}).setdefault(phase, {})
+            phase_state["status"] = "pending"
+            phase_state["failures"] = 0
+            phase_state["active_attempt"] = None
+            phase_state["human_answers"] = []
+            phase_state["last_feedback"] = None
+            phase_state["pending_feedback"] = None
+        self.state.pop("plan_candidate", None)
+
+        run = read_json(self.run_dir / "run.json")
+        run["sdd_sha256"] = None
+        run["sdd_approved_at"] = None
+        atomic_write_json(self.run_dir / "run.json", run)
+        self.run = run
+        self.state["current_phase"] = "sdd_drafting"
+        self.state["status"] = "IN_PROGRESS"
+        draft_state = self.state.setdefault("phases", {}).setdefault(
+            "sdd_drafting",
+            {"attempts": [], "failures": 0, "human_answers": [], "active_attempt": None},
+        )
+        draft_state["status"] = "pending"
+        draft_state["failures"] = 0
+        draft_state["active_attempt"] = None
+        draft_state["pending_feedback"] = None
+        self.save_state()
+
+        latest_attempts = draft_state.get("attempts") or []
+        task_id = next(
+            (item.get("task_id") for item in reversed(latest_attempts) if item.get("task_id")),
+            None,
+        )
+        self.create_human_gate(
+            phase="sdd_drafting",
+            task_id=task_id,
+            kind="approval",
+            question=self.sdd_drafting_gate_question(),
+            options=["approve", "reject"],
+        )
+        draft_state["status"] = "WAITING_APPROVAL"
+        self.save_state()
+        self.emit("SDD reopened for amendment")
+        self.print_waiting_instructions()
+
     def phase_out_dir(self, phase):
         path = self.run_dir / "outputs" / phase
         path.mkdir(parents=True, exist_ok=True)
@@ -1349,6 +1576,7 @@ class Factory:
     # ---------- prompt construction ----------
     def _role_instructions_path(self, phase):
         names = {
+            "sdd_drafting": "sdd-author.md",
             "spec_validation": "spec-validator.md",
             "feasibility": "feasibility-architect.md",
             "planning": "technical-planner.md",
@@ -1371,6 +1599,7 @@ class Factory:
 
     def _prompt_base(self, phase, attempt_no, out_dir, worktree_path):
         role_names = {
+            "sdd_drafting": "sdd_author",
             "spec_validation": "spec_validator",
             "feasibility": "architect",
             "planning": "architect",
@@ -1390,7 +1619,11 @@ class Factory:
             f"Role instructions (read first): {self._role_instructions_path(phase)}",
             f"Frozen issue snapshot: {self.run_dir / 'inputs' / 'issue.md'}",
             f"Frozen issue JSON: {self.run_dir / 'inputs' / 'issue.json'}",
-            f"Frozen SDD snapshot: {self.run_dir / 'inputs' / 'sdd.md'}",
+            (
+                "Frozen SDD snapshot: not created until developer approval"
+                if phase == "sdd_drafting"
+                else f"Frozen SDD snapshot: {self.run_dir / 'inputs' / 'sdd.md'}"
+            ),
             f"Output directory: {out_dir}",
             "",
             "Write all required output files into the Output directory above (absolute paths).",
@@ -1399,6 +1632,10 @@ class Factory:
             "When finished, end your turn normally (Orca reports worker_done automatically).",
             "",
         ]
+        assets_dir = self.run_dir / "inputs" / "assets"
+        if assets_dir.is_dir():
+            lines.append(f"SDD assets (screenshots): {assets_dir}")
+            lines.append("")
         answers = self._human_answers_text(phase)
         if answers != "None.":
             lines += ["## Human answers to previous questions", answers, ""]
@@ -1415,7 +1652,48 @@ class Factory:
         base = self._prompt_base(phase, attempt_no, out_dir, worktree)
         issue_ref = self.run.get("issue_ref")
         title = f"{issue_ref} {phase} attempt {attempt_no}"
-        if phase == "spec_validation":
+        if phase == "sdd_drafting":
+            po_sdd = self.run_dir / "inputs" / "po-sdd.md"
+            assets_dir = self.run_dir / "inputs" / "assets"
+            asset_names = sorted(path.name for path in assets_dir.iterdir() if path.is_file()) \
+                if assets_dir.is_dir() else []
+            current_sdd = Path(str(self.run.get("sdd_source") or ""))
+            if current_sdd.is_file():
+                current_sdd_input = (
+                    f"Current repository SDD for redraft (preserve developer edits and build on it): "
+                    f"{current_sdd}"
+                )
+            else:
+                current_sdd_input = "No current repository SDD exists yet."
+            spec = base + f"""
+Task: Draft a complete SDD for developer review using the PO's SDD and the repository.
+
+Inputs:
+- PO SDD attachment: {po_sdd}
+- Screenshots directory: {assets_dir}
+- Screenshot files: {", ".join(asset_names) if asset_names else "none"}
+- SDD template: {self.factory_root / 'factory-spec' / 'sdd' / 'spec-template.md'}
+- {current_sdd_input}
+- Developer rejection feedback is provided above under "Feedback that must be addressed in this attempt", when present.
+
+Preserve the PO's business content and meaning. Map it into the SDD template, including business context, stable-ID functional requirements, and Given/When/Then acceptance criteria derived from the success criteria. Inspect the repository to propose affected components, data/API changes, non-functional requirements, constraints, error handling and testing requirements. Never invent business rules; put unresolved points in "Open questions".
+
+Every AI-proposed technical statement or section must carry the exact marker text `[AI proposal: confirm]`. Image references in the draft must be relative and use the form `assets/<file>`.
+
+Required files in {out_dir}:
+1. `sdd-draft.md` — complete SDD draft.
+2. `drafting.json` — JSON object with:
+   - `status`: exactly DRAFTED or BLOCKED
+   - `summary`: concise result
+   - `artifacts`: list of artifact file names
+   - `evidence`: concrete repository/input evidence (non-empty when DRAFTED)
+   - `questions`: list of question objects
+   - `proposed_sections`: list of proposed technical sections
+   - `open_questions`: list of unresolved points
+
+Write only to the output directory. Do not edit the repository; the coordinator will place the draft for developer amendment.
+"""
+        elif phase == "spec_validation":
             spec = base + f"""
 Task: Validate the frozen issue snapshot and SDD snapshot. Do not design or implement code.
 
@@ -1544,6 +1822,43 @@ The implementation model is {developer_model}; state model/provider identity exa
         return title, spec
 
     # ---------- phase validators (worker phases) ----------
+    def validate_sdd_drafting(self, attempt, out_dir):
+        self.require_file(out_dir, "sdd-draft.md")
+        report = self.load_required_json(out_dir, "drafting.json")
+        status = self.require_common(report, {"DRAFTED", "BLOCKED"}, "sdd_drafting")
+        if status == "BLOCKED":
+            return {
+                "action": "stop",
+                "status": "BLOCKED",
+                "reason": f"SDD drafting was blocked: {report.get('summary')}",
+            }
+
+        draft_path = out_dir / "sdd-draft.md"
+        source = Path(self.run["sdd_source"])
+        draft_content = draft_path.read_text(encoding="utf-8")
+        if source.is_file() and source.read_bytes() != draft_path.read_bytes():
+            backup = (
+                self.run_dir / "outputs" / "history" / "sdd_drafting"
+                / f"repo-version-before-attempt-{attempt['attempt']}.md"
+            )
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, backup)
+        source.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(source, draft_content)
+        phase_state = self.state["phases"].setdefault("sdd_drafting", {})
+        phase_state["draft_sha256"] = sha256_file(source)
+        phase_state["pending_feedback"] = None
+        self.state["sdd_drafting_result"] = report
+        question = self.sdd_drafting_gate_question()
+        return {
+            "action": "wait_gate",
+            "kind": "approval",
+            "question": question,
+            "options": ["approve", "reject"],
+            "phase_status": "WAITING_APPROVAL",
+            "extra": {"draft_sha256": phase_state["draft_sha256"]},
+        }
+
     def validate_spec_validation(self, attempt, out_dir):
         report = self.load_required_json(out_dir, "validation_report.json")
         status = self.require_common(report, {"PASS", "QUESTIONS", "FAIL"}, "spec_validation")
@@ -1656,6 +1971,19 @@ The implementation model is {developer_model}; state model/provider identity exa
     def capture_implementation_changes(self, attempt, out_dir):
         impl = self.ensure_implementation_worktree()
         worktree = impl["worktree"]
+        if self.run.get("sdd_mode") == "jira_attachment":
+            sdd_snapshot = self.run_dir / "inputs" / "sdd.md"
+            if not sdd_snapshot.is_file():
+                raise AttemptValidationError(
+                    f"Approved SDD snapshot is missing: {sdd_snapshot}"
+                )
+            issue_key = str(self.run.get("issue_key") or self.run.get("issue_ref"))
+            spec_dir = Path(worktree) / "specs" / issue_key
+            spec_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(sdd_snapshot, spec_dir / "spec.md")
+            input_assets = self.run_dir / "inputs" / "assets"
+            if input_assets.is_dir():
+                shutil.copytree(input_assets, spec_dir / "assets", dirs_exist_ok=True)
         git_env = os.environ.copy()
         author_name = os.environ.get("FACTORY_GIT_AUTHOR_NAME", "Orca Software Factory")
         author_email = os.environ.get("FACTORY_GIT_AUTHOR_EMAIL", "factory@localhost")
@@ -1678,12 +2006,30 @@ The implementation model is {developer_model}; state model/provider identity exa
         if not base:
             raise AttemptValidationError("Implementation worktree base commit is not recorded")
         head = self.git(worktree, ["rev-parse", "HEAD"]).stdout.strip()
-        if head == base:
+        jira_attachment_mode = self.run.get("sdd_mode") == "jira_attachment"
+        if jira_attachment_mode:
+            issue_key = str(self.run.get("issue_key") or self.run.get("issue_ref"))
+            sdd_prefix = f"specs/{issue_key}/"
+            changed_paths = self.git(worktree, ["diff", "--name-only", base, "HEAD"]).stdout.splitlines()
+            code_paths = [path for path in changed_paths if not path.startswith(sdd_prefix)]
+            if not code_paths:
+                raise AttemptValidationError(
+                    "Implementation produced no git changes in the assigned worktree; modify the required code/tests."
+                )
+        elif head == base:
             raise AttemptValidationError(
                 "Implementation produced no git changes in the assigned worktree; modify the required code/tests."
             )
-        diff_text = self.git(worktree, ["diff", "--binary", base, "HEAD"]).stdout
-        if not diff_text.strip():
+        diff_proc = subprocess.run(
+            ["git", "-C", str(worktree), "diff", "--binary", base, "HEAD"],
+            capture_output=True,
+            timeout=120,
+        )
+        if diff_proc.returncode != 0:
+            detail = diff_proc.stderr.decode("utf-8", errors="replace").strip()
+            raise CoordinatorError(f"git diff --binary failed: {detail[:500]}")
+        diff_bytes = diff_proc.stdout
+        if not diff_bytes.strip():
             raise AttemptValidationError(
                 "Implementation produced an empty diff; modify the required code/tests."
             )
@@ -1701,7 +2047,7 @@ The implementation model is {developer_model}; state model/provider identity exa
             if line.strip()
         ]
         diff_path = out_dir / "diff.patch"
-        atomic_write(diff_path, diff_text)
+        atomic_write_bytes(diff_path, diff_bytes)
         atomic_write(out_dir / "diff-stat.txt", diff_stat + "\n")
         atomic_write_json(out_dir / "changed-files-authoritative.json", {
             "base_commit": base,
@@ -2054,7 +2400,7 @@ The implementation model is {developer_model}; state model/provider identity exa
 
     # ---------- MR/PR creation phase ----------
     def _latest_task_id(self):
-        for phase in ("independent_review", "planning", "implementation", "spec_validation"):
+        for phase in ("independent_review", "planning", "implementation", "spec_validation", "sdd_drafting"):
             ps = self.state["phases"].get(phase) or {}
             for attempt in reversed(ps.get("attempts") or []):
                 if attempt.get("task_id"):
@@ -2465,6 +2811,12 @@ The implementation model is {developer_model}; state model/provider identity exa
         )
 
     # ---------- phase handlers / main loop ----------
+    def phase_sdd_drafting(self):
+        return self.run_worker_phase(
+            "sdd_drafting", self.build_prompt, self.validate_sdd_drafting,
+            self.run.get("repository"),
+        )
+
     def phase_spec_validation(self):
         return self.run_worker_phase(
             "spec_validation", self.build_prompt, self.validate_spec_validation,
@@ -2505,6 +2857,7 @@ The implementation model is {developer_model}; state model/provider identity exa
 
     def drive(self):
         handlers = {
+            "sdd_drafting": self.phase_sdd_drafting,
             "spec_validation": self.phase_spec_validation,
             "feasibility": self.phase_feasibility,
             "planning": self.phase_planning,
@@ -2599,6 +2952,7 @@ def main():
     resume.add_argument("--answer", default=None)
     resume.add_argument("--answer-file", default=None)
     resume.add_argument("--retry", action="store_true")
+    resume.add_argument("--reopen-sdd", action="store_true")
     args = parser.parse_args()
 
     try:
@@ -2634,6 +2988,13 @@ def main():
             factory.init_state()
             return 0
         if args.command == "resume":
+            if args.reopen_sdd:
+                try:
+                    factory.reopen_sdd()
+                except CoordinatorError as exc:
+                    print(f"Error: {exc}", file=sys.stderr)
+                    return 2
+                return 0
             if factory.state.get("status") == "COMPLETED":
                 factory.emit("workflow already COMPLETED")
                 factory._print_completion_summary()

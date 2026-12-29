@@ -30,6 +30,7 @@ FACTORY_ROOT = Path(__file__).resolve().parent.parent
 RUNS_ROOT = FACTORY_ROOT / ".factory" / "runs"
 
 PHASES = [
+    "sdd_drafting",
     "spec_validation",
     "feasibility",
     "planning",
@@ -41,28 +42,31 @@ PHASES = [
 ]
 
 PHASE_LABELS = {
-    "spec_validation": "Validación del SDD",
-    "feasibility": "Análisis de viabilidad",
-    "planning": "Planificación",
-    "implementation": "Implementación",
+    "sdd_drafting": "SDD drafting",
+    "spec_validation": "SDD validation",
+    "feasibility": "Feasibility analysis",
+    "planning": "Planning",
+    "implementation": "Implementation",
     "testing": "Testing",
-    "independent_review": "Revisión independiente",
-    "mr_creation": "Publicación MR/PR",
-    "notification": "Notificación",
+    "independent_review": "Independent review",
+    "mr_creation": "MR/PR publication",
+    "notification": "Notification",
 }
 
 PHASE_HINTS = {
-    "spec_validation": "Comprueba que issue y SDD son suficientes y coherentes.",
-    "feasibility": "Evalúa si el cambio es viable en el repositorio.",
-    "planning": "Prepara el plan técnico y los comandos de test; requiere aprobación humana.",
-    "implementation": "Desarrolla el cambio en un worktree dedicado.",
-    "testing": "Ejecuta los tests deterministas aprobados en el plan.",
-    "independent_review": "Revisión independiente con trazabilidad de requisitos.",
-    "mr_creation": "Publica la rama y crea/actualiza el PR o MR tras aprobación humana.",
-    "notification": "Envía la notificación global al canal configurado.",
+    "sdd_drafting": "Imports the PO's SDD from Jira and drafts the technical sections; developer amendment and approval required.",
+    "spec_validation": "Checks that the issue and SDD are sufficient and coherent.",
+    "feasibility": "Assesses whether the change is viable in the repository.",
+    "planning": "Prepares the technical plan and test commands; human approval is required.",
+    "implementation": "Implements the change in a dedicated worktree.",
+    "testing": "Runs the deterministic tests approved in the plan.",
+    "independent_review": "Independent review with requirements traceability.",
+    "mr_creation": "Publishes the branch and creates/updates the PR or MR after human approval.",
+    "notification": "Sends a notification to the configured global channel.",
 }
 
 REPORT_CANDIDATES = {
+    "sdd_drafting": ["outputs/sdd_drafting/drafting.json"],
     "spec_validation": ["outputs/spec_validation/validation_report.json"],
     "feasibility": ["outputs/feasibility/feasibility.json"],
     "planning": ["approved/plan.json", "outputs/planning/plan.json"],
@@ -75,6 +79,7 @@ REPORT_CANDIDATES = {
 # Basenames used as a fallback when the canonical path is not present
 # (e.g. reports archived under outputs/history/<phase>/attempt-N/).
 REPORT_BASENAMES = {
+    "sdd_drafting": "drafting.json",
     "spec_validation": "validation_report.json",
     "feasibility": "feasibility.json",
     "planning": "plan.json",
@@ -244,7 +249,7 @@ def _normalize_questions(raw):
                 blocking = item.get("blocking")
                 suffix = ""
                 if blocking is True:
-                    suffix = " (bloqueante)"
+                    suffix = " (blocking)"
                 questions.append(f"{qid + ': ' if qid else ''}{str(text)[:600]}{suffix}")
             elif item:
                 questions.append(str(item)[:600])
@@ -272,7 +277,7 @@ def summarize_report(phase, report):
         if provider or http_status:
             status = f"{provider} HTTP {http_status}".strip()
             if not summary and str(http_status).startswith("2"):
-                summary = "Notificación enviada"
+                summary = "Notification sent"
     result = {
         "status": status,
         "summary": summary[:1500],
@@ -292,7 +297,7 @@ def summarize_report(phase, report):
         commands = report.get("test_commands")
         if isinstance(commands, list):
             result["test_commands"] = [str(item) for item in commands[:20]]
-        result["summary"] = summary[:1500] or "Plan listo para aprobación"
+        result["summary"] = summary[:1500] or "Plan ready for approval"
     return result
 
 
@@ -381,7 +386,7 @@ def collect_events(run_dir):
 def _run_orca_json(args, timeout=3.0):
     exe = os.environ.get("FACTORY_ORCA_CLI") or shutil.which("orca-ide")
     if not exe:
-        return None, "orca-ide no encontrado en PATH"
+        return None, "orca-ide not found on PATH"
     try:
         proc = subprocess.run(
             [exe] + args,
@@ -391,25 +396,25 @@ def _run_orca_json(args, timeout=3.0):
             env=os.environ,
         )
     except subprocess.TimeoutExpired:
-        return None, "orca-ide no respondió a tiempo"
+        return None, "orca-ide did not respond in time"
     except OSError as exc:
-        return None, f"no se pudo ejecutar orca-ide: {exc}"
+        return None, f"could not run orca-ide: {exc}"
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
         return None, detail[:400] or f"orca-ide exit {proc.returncode}"
     try:
         payload = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        return None, "respuesta JSON inválida de orca-ide"
+        return None, "Invalid JSON response from orca-ide"
     if not payload.get("ok"):
         error = payload.get("error") or {}
-        return None, str(error.get("message") or error.get("code") or "error de orca-ide")[:400]
+        return None, str(error.get("message") or error.get("code") or "orca-ide error")[:400]
     return payload.get("result") or {}, None
 
 
 def collect_orca_info(orca_run_id):
     if not orca_run_id:
-        return {"workers": [], "tasks": [], "error": "run_id no disponible"}
+        return {"workers": [], "tasks": [], "error": "run_id unavailable"}
     now = time.monotonic()
     with _orca_cache_lock:
         cached = _orca_cache.get(orca_run_id)
@@ -475,19 +480,27 @@ def build_resume_commands(run, state):
     if gate:
         if gate.get("kind") == "approval":
             commands = [
-                {"label": "Aprobar", "command": f"{base} --approve"},
-                {"label": "Rechazar con motivo", "command": f"{base} --reject --answer \"motivo\""},
+                {"label": "Approve", "command": f"{base} --approve"},
+                {"label": "Reject with reason", "command": f"{base} --reject --answer \"reason\""},
             ]
         else:
             commands = [
-                {"label": "Responder", "command": f"{base} --answer \"respuesta\""},
-                {"label": "Responder desde fichero", "command": f"{base} --answer-file /ruta/respuesta.md"},
+                {"label": "Answer", "command": f"{base} --answer \"answer\""},
+                {"label": "Answer from file", "command": f"{base} --answer-file /path/to/answer.md"},
             ]
     status = str(state.get("status") or "")
     if status in ("BLOCKED", "FAILED"):
-        commands.append({"label": "Reintentar fase", "command": f"{base} --retry"})
+        commands.append({"label": "Retry phase", "command": f"{base} --retry"})
+    implementation = (state.get("phases") or {}).get("implementation") or {}
+    if run.get("sdd_mode") == "jira_attachment" and \
+            (gate.get("phase") in {"spec_validation", "feasibility", "planning"}) and \
+            not implementation.get("attempts"):
+        commands.append({
+            "label": "Reopen SDD for amendment",
+            "command": f"{base} --reopen-sdd",
+        })
     if not commands:
-        commands.append({"label": "Reanudar / comprobar puerta en Orca", "command": base})
+        commands.append({"label": "Resume / check gate in Orca", "command": base})
     return commands
 
 
@@ -509,8 +522,9 @@ def collect_run_payload(entry):
                 if isinstance(item, dict) and item.get("attempt") == active_no:
                     active_attempt = item
                     break
-        status = str(ps.get("status") or "pending")
-        if status in ("COMPLETED", "APPROVED"):
+        missing_draft_state = name == "sdd_drafting" and name not in phases_state
+        status = str(ps.get("status") or ("SKIPPED" if missing_draft_state else "pending"))
+        if status in ("COMPLETED", "APPROVED", "SKIPPED"):
             complete_count += 1
         report = reports.get(name)
         phases.append({
@@ -565,6 +579,7 @@ def collect_run_payload(entry):
             "run_id": run.get("run_id"),
             "created_at": run.get("created_at"),
             "sdd_source": run.get("sdd_source"),
+            "sdd_mode": run.get("sdd_mode"),
         },
         "run_dir": str(run_dir),
         "status": status,
@@ -578,6 +593,7 @@ def collect_run_payload(entry):
         "human_decisions": (state.get("human_decisions") or [])[-10:],
         "implementation": state.get("implementation") or {},
         "approved_plan": state.get("approved_plan") or {},
+        "sdd_writeback": state.get("sdd_writeback") or {},
         "updated_at": state.get("updated_at"),
         "coordinator_active": coordinator_is_running(run_dir),
         "active_attempt": active_attempt,
@@ -608,11 +624,11 @@ def list_runs_payload(entries):
 
 
 INDEX_HTML = r"""<!doctype html>
-<html lang="es">
+<html lang="en-GB">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Orca Software Factory — Progreso</title>
+<title>Orca Software Factory — Progress</title>
 <style>
 :root {
   color-scheme: light dark;
@@ -729,7 +745,7 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
   display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px;
   border-radius: 999px; font-weight: 700; font-size: 13px; white-space: nowrap;
 }
-.st-completed, .st-approved { color: var(--ok); background: var(--ok-bg); }
+.st-completed, .st-approved, .st-skipped { color: var(--ok); background: var(--ok-bg); }
 .st-running, .st-in_progress { color: var(--run); background: var(--run-bg); }
 .st-waiting_for_human, .st-waiting_approval, .st-retrying { color: var(--wait); background: var(--wait-bg); }
 .st-failed, .st-blocked, .st-changes_requested { color: var(--fail); background: var(--fail-bg); }
@@ -766,7 +782,7 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
   font-weight: 700; font-size: 12px; background: var(--pending-bg); color: var(--pending);
   position: relative; z-index: 1; border: 1px solid var(--border);
 }
-.phase.st-completed .phase-step, .phase.st-approved .phase-step { background: var(--ok); color: #fff; border-color: transparent; }
+.phase.st-completed .phase-step, .phase.st-approved .phase-step, .phase.st-skipped .phase-step { background: var(--ok); color: #fff; border-color: transparent; }
 .phase.st-running .phase-step, .phase.st-in_progress .phase-step { background: var(--run); color: #fff; border-color: transparent; }
 .phase.st-waiting_for_human .phase-step, .phase.st-waiting_approval .phase-step { background: var(--wait); color: #fff; border-color: transparent; }
 .phase.st-failed .phase-step, .phase.st-blocked .phase-step, .phase.st-changes_requested .phase-step { background: var(--fail); color: #fff; border-color: transparent; }
@@ -853,44 +869,45 @@ details.report-extra summary { cursor: pointer; color: var(--muted); font-size: 
 <header class="topbar">
   <div class="brand"><span class="logo">◆</span> Orca Software Factory</div>
   <div class="run-select">
-    <select id="run-select" title="Seleccionar ejecución"></select>
-    <button id="refresh-btn" title="Actualizar ahora">Actualizar</button>
-    <span class="live" id="live-indicator"><span class="dot"></span><span id="live-text">En directo</span></span>
+    <select id="run-select" title="Select run"></select>
+    <button id="refresh-btn" title="Refresh now">Refresh</button>
+    <span class="live" id="live-indicator"><span class="dot"></span><span id="live-text">Live</span></span>
   </div>
 </header>
 <main class="wrap">
   <div class="banner" id="banner"></div>
-  <div id="content"><div class="card"><div class="empty">Cargando dashboard…</div></div></div>
+  <div id="content"><div class="card"><div class="empty">Loading dashboard…</div></div></div>
 </main>
 <div class="toast" id="toast"></div>
 <div class="modal-backdrop" id="modal-backdrop">
   <div class="modal">
     <div class="modal-head">
       <div class="path" id="modal-path"></div>
-      <button id="modal-close">Cerrar</button>
+      <button id="modal-close">Close</button>
     </div>
     <pre id="modal-body"></pre>
   </div>
 </div>
 <script>
 const STATUS_LABELS = {
-  IN_PROGRESS: 'En progreso',
-  WAITING_FOR_HUMAN: 'Esperando humano',
-  COMPLETED: 'Completado',
-  BLOCKED: 'Bloqueado',
-  FAILED: 'Fallido',
-  RUNNING: 'En curso',
-  APPROVED: 'Aprobado',
-  WAITING_APPROVAL: 'Esperando aprobación',
-  RETRYING: 'Reintentando',
-  CHANGES_REQUESTED: 'Cambios solicitados',
-  PENDING: 'Pendiente',
-  pending: 'Pendiente',
+  IN_PROGRESS: 'In progress',
+  WAITING_FOR_HUMAN: 'Waiting for a person',
+  COMPLETED: 'Completed',
+  BLOCKED: 'Blocked',
+  FAILED: 'Failed',
+  RUNNING: 'Running',
+  APPROVED: 'Approved',
+  SKIPPED: 'Skipped',
+  WAITING_APPROVAL: 'Waiting for approval',
+  RETRYING: 'Retrying',
+  CHANGES_REQUESTED: 'Changes requested',
+  PENDING: 'Pending',
+  pending: 'Pending',
   PASS: 'PASS',
   FAIL: 'FAIL'
 };
 const STATUS_ICONS = {
-  COMPLETED: '✓', APPROVED: '✓', RUNNING: '●', IN_PROGRESS: '●',
+  COMPLETED: '✓', APPROVED: '✓', SKIPPED: '✓', RUNNING: '●', IN_PROGRESS: '●',
   WAITING_FOR_HUMAN: '⏸', WAITING_APPROVAL: '⏸', RETRYING: '↻',
   FAILED: '✕', BLOCKED: '✕', CHANGES_REQUESTED: '✕'
 };
@@ -904,7 +921,7 @@ function esc(value) {
     .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 }
-function statusLabel(status) { return STATUS_LABELS[status] || status || 'Desconocido'; }
+function statusLabel(status) { return STATUS_LABELS[status] || status || 'Unknown'; }
 function statusClass(status) {
   const s = String(status || 'pending').toLowerCase().replace(/[^a-z_]/g, '_');
   return 'st-' + s;
@@ -919,7 +936,7 @@ function fmtDate(iso, withDate = true) {
   const opts = withDate
     ? { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' }
     : { hour: '2-digit', minute: '2-digit', second: '2-digit' };
-  return new Intl.DateTimeFormat('es-ES', opts).format(d);
+  return new Intl.DateTimeFormat('en-GB', opts).format(d);
 }
 function fmtBytes(n) {
   if (n == null) return '';
@@ -947,12 +964,12 @@ function toast(text) {
 async function copyText(text) {
   try {
     await navigator.clipboard.writeText(text);
-    toast('Comando copiado');
+    toast('Command copied');
   } catch (e) {
     const ta = document.createElement('textarea');
     ta.value = text; document.body.appendChild(ta); ta.select();
-    try { document.execCommand('copy'); toast('Comando copiado'); }
-    catch (_) { toast('No se pudo copiar'); }
+    try { document.execCommand('copy'); toast('Command copied'); }
+    catch (_) { toast('Could not copy'); }
     ta.remove();
   }
 }
@@ -987,7 +1004,7 @@ async function loadRuns() {
   app.runId = wanted || null;
   const select = document.getElementById('run-select');
   if (!app.runs.length) {
-    select.innerHTML = '<option value="">Sin ejecuciones</option>';
+    select.innerHTML = '<option value="">No runs</option>';
     select.disabled = true;
     return;
   }
@@ -1014,14 +1031,14 @@ async function refresh() {
     app.lastOk = Date.now();
     const live = document.getElementById('live-indicator');
     live.classList.remove('stale');
-    document.getElementById('live-text').textContent = 'En directo · ' + new Date().toLocaleTimeString('es-ES');
+    document.getElementById('live-text').textContent = 'Live · ' + new Date().toLocaleTimeString('en-GB');
     showBanner('');
     render(data);
   } catch (e) {
     const live = document.getElementById('live-indicator');
     live.classList.add('stale');
-    document.getElementById('live-text').textContent = 'Sin conexión';
-    showBanner('No se pudo actualizar el estado del servidor local: ' + e.message);
+    document.getElementById('live-text').textContent = 'Offline';
+    showBanner('Could not update the local server status: ' + e.message);
   } finally {
     app.loading = false;
   }
@@ -1030,6 +1047,7 @@ async function refresh() {
 function renderHero(d) {
   const r = d.run || {};
   const status = d.status;
+  const writeback = d.sdd_writeback || {};
   const issueTitle = `${r.issue_ref || r.issue_key || ''} — ${r.objective || ''}`;
   const issueLink = r.issue_url
     ? `<a href="${esc(r.issue_url)}" target="_blank" rel="noopener">${esc(r.issue_ref || r.issue_key)}</a>`
@@ -1039,11 +1057,14 @@ function renderHero(d) {
     ? `<a href="${esc(r.scm_web_url)}" target="_blank" rel="noopener">${esc(repoTxt || r.scm_web_url)}</a>`
     : esc(repoTxt || '—');
   const coords = d.coordinator_active === true
-    ? '<span class="chip"><b>Coordinador</b> activo</span>'
+    ? '<span class="chip"><b>Coordinator</b> active</span>'
     : d.coordinator_active === false
-      ? '<span class="chip"><b>Coordinador</b> inactivo</span>'
+      ? '<span class="chip"><b>Coordinator</b> inactive</span>'
       : '';
   const phase = d.current_phase_label || d.current_phase || '—';
+  const jiraSddChip = r.sdd_mode === 'jira_attachment' && writeback.status
+    ? `<span class="chip"><b>Jira SDD</b> ${esc(writeback.status)}</span>`
+    : '';
   return `
   <section class="hero">
     <div class="hero-top">
@@ -1051,11 +1072,12 @@ function renderHero(d) {
         <h1>${issueLink} <span class="muted" style="font-weight:500;font-size:14px">· ${esc(r.issue_tracker || '')}</span></h1>
         <p class="objective">${esc(r.objective || issueTitle)}</p>
         <div class="chips">
-          <span class="chip"><b>Repositorio</b> ${repoLink}</span>
-          <span class="chip"><b>Fase</b> ${esc(phase)}</span>
-          <span class="chip"><b>Rama base</b> ${esc(r.base_branch || '—')}</span>
-          <span class="chip"><b>Notificación</b> ${esc(r.notification_provider || '—')}</span>
+          <span class="chip"><b>Repository</b> ${repoLink}</span>
+          <span class="chip"><b>Phase</b> ${esc(phase)}</span>
+          <span class="chip"><b>Base branch</b> ${esc(r.base_branch || '—')}</span>
+          <span class="chip"><b>Notification</b> ${esc(r.notification_provider || '—')}</span>
           <span class="chip"><b>Orca Run</b> ${esc(r.run_id || '—')}</span>
+          ${jiraSddChip}
           ${coords}
         </div>
       </div>
@@ -1066,23 +1088,23 @@ function renderHero(d) {
       <span class="progress-label">${d.progress || 0}%</span>
     </div>
     <div class="small muted" style="margin-top:8px">
-      Actualizado: ${esc(fmtDate(d.updated_at || d.generated_at))} · SDD: ${esc(r.sdd_source || '—')}
+      Updated: ${esc(fmtDate(d.updated_at || d.generated_at))} · SDD: ${esc(r.sdd_source || '—')}
     </div>
   </section>`;
 }
 
 function renderPhase(phase, currentPhase) {
   const st = phase.status || 'pending';
-  const isCurrent = phase.name === currentPhase && st !== 'pending' && st !== 'COMPLETED' && st !== 'APPROVED';
+  const isCurrent = phase.name === currentPhase && st !== 'pending' && st !== 'COMPLETED' && st !== 'APPROVED' && st !== 'SKIPPED';
   const cls = `phase ${isCurrent ? 'current' : ''} st-${String(st).toLowerCase().replace(/[^a-z_]/g, '_')}`;
   const meta = [];
-  if (phase.attempts) meta.push(`${phase.attempts} intento${phase.attempts === 1 ? '' : 's'}`);
-  if (phase.failures) meta.push(`${phase.failures} fallo${phase.failures === 1 ? '' : 's'}`);
+  if (phase.attempts) meta.push(`${phase.attempts} attempt${phase.attempts === 1 ? '' : 's'}`);
+  if (phase.failures) meta.push(`${phase.failures} failure${phase.failures === 1 ? '' : 's'}`);
   const attempt = phase.active_attempt;
   if (attempt && attempt.started_at) {
-    meta.push(`inicio ${fmtDate(attempt.started_at)}`);
+    meta.push(`started ${fmtDate(attempt.started_at)}`);
   }
-  if (attempt && attempt.model) meta.push(`modelo ${attempt.model}`);
+  if (attempt && attempt.model) meta.push(`model ${attempt.model}`);
   let reportHtml = '';
   if (phase.report) {
     const rep = phase.report;
@@ -1093,9 +1115,9 @@ function renderPhase(phase, currentPhase) {
     reportHtml = `
       <div class="phase-report">
         <div><span class="report-status">${esc(rep.status || '')}</span><span class="report-summary">${esc(rep.summary || '')}</span></div>
-        ${questions ? `<details class="report-extra"><summary>Preguntas (${(rep.questions || []).length})</summary><ul class="findings" style="color:var(--wait)">${questions}</ul></details>` : ''}
-        ${findings ? `<details class="report-extra" open><summary>Hallazgos (${(rep.findings || []).length})</summary><ul class="findings">${findings}</ul></details>` : ''}
-        ${rep.path ? `<div class="small muted" style="margin-top:6px"><a href="#" data-artifact="${esc(rep.path)}">Ver informe</a></div>` : ''}
+        ${questions ? `<details class="report-extra"><summary>Questions (${(rep.questions || []).length})</summary><ul class="findings" style="color:var(--wait)">${questions}</ul></details>` : ''}
+        ${findings ? `<details class="report-extra" open><summary>Findings (${(rep.findings || []).length})</summary><ul class="findings">${findings}</ul></details>` : ''}
+        ${rep.path ? `<div class="small muted" style="margin-top:6px"><a href="#" data-artifact="${esc(rep.path)}">View report</a></div>` : ''}
       </div>`;
   }
   return `
@@ -1118,12 +1140,12 @@ function renderGate(d) {
   if (gate) {
     const commands = (d.commands || []).map(c => `
       <div class="cmd-label">${esc(c.label)}</div>
-      <div class="cmd"><code>${esc(c.command)}</code><button data-copy="${esc(c.command)}">Copiar</button></div>
+      <div class="cmd"><code>${esc(c.command)}</code><button data-copy="${esc(c.command)}">Copy</button></div>
     `).join('');
     return `
       <section class="card gate-card">
-        <h2>⏸ Acción humana requerida <span class="count">${esc(gate.phase || '')} · ${esc(gate.kind || '')}</span></h2>
-        <div class="gate-question">${esc(gate.question || 'La ejecución está esperando una decisión humana.')}</div>
+        <h2>⏸ Human action required <span class="count">${esc(gate.phase || '')} · ${esc(gate.kind || '')}</span></h2>
+        <div class="gate-question">${esc(gate.question || 'The run is waiting for a human decision.')}</div>
         ${gate.id ? `<div class="small muted">Orca gate: <span class="mono">${esc(gate.id)}</span></div>` : ''}
         ${commands}
       </section>`;
@@ -1133,12 +1155,12 @@ function renderGate(d) {
     const err = d.last_error || {};
     const commands = (d.commands || []).map(c => `
       <div class="cmd-label">${esc(c.label)}</div>
-      <div class="cmd"><code>${esc(c.command)}</code><button data-copy="${esc(c.command)}">Copiar</button></div>
+      <div class="cmd"><code>${esc(c.command)}</code><button data-copy="${esc(c.command)}">Copy</button></div>
     `).join('');
     return `
       <section class="error-box">
-        <div class="title">${status === 'BLOCKED' ? 'Ejecución bloqueada' : 'Ejecución fallida'}${err.phase ? ' en ' + esc(err.phase) : ''}</div>
-        <div class="reason">${esc(err.reason || 'Sin detalle disponible')}</div>
+        <div class="title">${status === 'BLOCKED' ? 'Run blocked' : 'Run failed'}${err.phase ? ' in ' + esc(err.phase) : ''}</div>
+        <div class="reason">${esc(err.reason || 'No details available')}</div>
         <div class="row" style="margin-top:10px">${commands}</div>
       </section>`;
   }
@@ -1147,9 +1169,9 @@ function renderGate(d) {
     const notif = (d.phases || []).find(p => p.name === 'notification')?.report || {};
     return `
       <section class="card">
-        <h2>✅ Flujo completado</h2>
+        <h2>✅ Workflow completed</h2>
         ${mr.url ? `<div>${esc(mr.kind || 'MR/PR')}: <a href="${esc(mr.url)}" target="_blank" rel="noopener">${esc(mr.url)}</a></div>` : ''}
-        ${notif.status ? `<div class="small muted" style="margin-top:6px">Notificación: ${esc(notif.status)}</div>` : ''}
+        ${notif.status ? `<div class="small muted" style="margin-top:6px">Notification: ${esc(notif.status)}</div>` : ''}
       </section>`;
   }
   return '';
@@ -1168,13 +1190,13 @@ function renderWorkers(d) {
     html += `
       <div class="worker active">
         <div class="worker-top">
-          <span class="worker-title">Intento activo · ${esc(attempt.phase_label || attempt.phase || '')}</span>
+          <span class="worker-title">Active attempt · ${esc(attempt.phase_label || attempt.phase || '')}</span>
           <span class="phase-status ${statusClass(status)}">${esc(statusLabel(status))}</span>
         </div>
         <div class="worker-grid">
-          <div class="kv"><span class="k">Modelo</span><span class="v">${esc(attempt.model || '—')}</span></div>
-          <div class="kv"><span class="k">Inicio</span><span class="v">${esc(fmtDate(attempt.started_at))} (${esc(duration(attempt.started_at))})</span></div>
-          <div class="kv"><span class="k">Task Orca</span><span class="v mono">${esc(attempt.task_id || '—')}</span></div>
+          <div class="kv"><span class="k">Model</span><span class="v">${esc(attempt.model || '—')}</span></div>
+          <div class="kv"><span class="k">Started</span><span class="v">${esc(fmtDate(attempt.started_at))} (${esc(duration(attempt.started_at))})</span></div>
+          <div class="kv"><span class="k">Orca Task</span><span class="v mono">${esc(attempt.task_id || '—')}</span></div>
           <div class="kv"><span class="k">Dispatch</span><span class="v mono">${esc(attempt.dispatch_id || '—')}</span></div>
           <div class="kv"><span class="k">Worktree</span><span class="v mono">${esc(attempt.worktree || '—')}</span></div>
         </div>
@@ -1197,21 +1219,21 @@ function renderWorkers(d) {
             ${w.liveness ? `<span class="chip">${esc(w.liveness)}</span>` : ''}
           </div>
           <div class="worker-grid">
-            <div class="kv"><span class="k">Agente</span><span class="v">${esc(w.agent || '—')}</span></div>
+            <div class="kv"><span class="k">Agent</span><span class="v">${esc(w.agent || '—')}</span></div>
             <div class="kv"><span class="k">Task status</span><span class="v">${esc(task.status || '—')}</span></div>
-            <div class="kv"><span class="k">Estado worker</span><span class="v">${esc(w.state || '—')}${w.activity ? ' · ' + esc(w.activity) : ''}</span></div>
-            <div class="kv"><span class="k">Última actividad</span><span class="v">${esc(w.last_activity || '—')}</span></div>
+            <div class="kv"><span class="k">Worker state</span><span class="v">${esc(w.state || '—')}${w.activity ? ' · ' + esc(w.activity) : ''}</span></div>
+            <div class="kv"><span class="k">Last activity</span><span class="v">${esc(w.last_activity || '—')}</span></div>
             <div class="kv"><span class="k">Terminal</span><span class="v">${esc(w.terminal_state || '—')}</span></div>
             <div class="kv"><span class="k">Dispatch</span><span class="v mono">${esc(w.dispatch_id || '—')}</span></div>
           </div>
         </div>`;
     }).join('');
   }
-  if (!html) html = '<div class="empty">No hay workers activos en Orca para esta ejecución.</div>';
+  if (!html) html = '<div class="empty">No active workers on Orca for this run.</div>';
   if (orca.error) html += `<div class="small muted" style="margin-top:10px">Orca CLI: ${esc(orca.error)}</div>`;
   return `
     <section class="card">
-      <h2>Workers de Orca <span class="count">${workers.length} en el Run</span></h2>
+      <h2>Orca Workers <span class="count">${workers.length} in the Run</span></h2>
       ${html}
     </section>`;
 }
@@ -1221,15 +1243,15 @@ function renderImplementation(d) {
   const plan = d.approved_plan || {};
   if (!impl.branch && !impl.worktree && !plan.plan_hash) return '';
   const items = [];
-  if (impl.branch) items.push(`<div class="kv"><span class="k">Rama</span><span class="v mono">${esc(impl.branch)}</span></div>`);
+  if (impl.branch) items.push(`<div class="kv"><span class="k">Branch</span><span class="v mono">${esc(impl.branch)}</span></div>`);
   if (impl.worktree) items.push(`<div class="kv"><span class="k">Worktree</span><span class="v mono">${esc(impl.worktree)}</span></div>`);
   if (impl.diff_stat) items.push(`<div class="kv"><span class="k">Diff</span><span class="v mono">${esc(impl.diff_stat)}</span></div>`);
-  if ((impl.changed_files || []).length) items.push(`<div class="kv"><span class="k">Ficheros</span><span class="v">${impl.changed_files.length} cambiados</span></div>`);
-  if (plan.plan_hash) items.push(`<div class="kv"><span class="k">Plan aprobado</span><span class="v mono">${esc(String(plan.plan_hash).slice(0, 12))}…</span></div>`);
+  if ((impl.changed_files || []).length) items.push(`<div class="kv"><span class="k">Files</span><span class="v">${impl.changed_files.length} changed</span></div>`);
+  if (plan.plan_hash) items.push(`<div class="kv"><span class="k">Approved plan</span><span class="v mono">${esc(String(plan.plan_hash).slice(0, 12))}…</span></div>`);
   if (!items.length) return '';
   return `
     <section class="card">
-      <h2>Implementación y plan aprobado</h2>
+      <h2>Implementation and approved plan</h2>
       <div class="worker-grid">${items.join('')}</div>
     </section>`;
 }
@@ -1242,9 +1264,9 @@ function renderArtifacts(d) {
     </button>`).join('');
   return `
     <section class="card">
-      <h2>Artefactos <span class="count">${artifacts.length} ficheros</span></h2>
-      <div class="section-desc">Salidas, plan aprobado, snapshots de entrada y tareas de la ejecución.</div>
-      <div class="artifacts">${buttons || '<span class="empty">Todavía no hay artefactos.</span>'}</div>
+      <h2>Artefacts <span class="count">${artifacts.length} files</span></h2>
+      <div class="section-desc">Outputs, approved plan, input snapshots and run tasks.</div>
+      <div class="artifacts">${buttons || '<span class="empty">No artefacts yet.</span>'}</div>
     </section>`;
 }
 
@@ -1266,12 +1288,12 @@ function renderTimeline(d) {
   const items = events.map(ev => `
     <li>
       <span class="time" title="${esc(ev.ts || '')}">${esc(fmtDate(ev.ts, false))}</span>
-      <span class="event"><b>${esc(ev.event || 'evento')}</b><span class="detail">${esc(renderEventDetail(ev))}</span></span>
+      <span class="event"><b>${esc(ev.event || 'event')}</b><span class="detail">${esc(renderEventDetail(ev))}</span></span>
     </li>`).join('');
   return `
     <section class="card">
-      <h2>Actividad <span class="count">últimos ${events.length} eventos</span></h2>
-      <ul class="timeline">${items || '<li class="empty">Sin eventos todavía.</li>'}</ul>
+      <h2>Activity <span class="count">last ${events.length} events</span></h2>
+      <ul class="timeline">${items || '<li class="empty">No events yet.</li>'}</ul>
     </section>`;
 }
 
@@ -1283,7 +1305,7 @@ function render(d) {
     <div class="grid">
       <div>
         <section class="card">
-          <h2>Fases del flujo <span class="count">${d.phases.filter(p => ['COMPLETED','APPROVED'].includes(p.status)).length}/${d.phases.length}</span></h2>
+          <h2>Workflow phases <span class="count">${d.phases.filter(p => ['COMPLETED','APPROVED','SKIPPED'].includes(p.status)).length}/${d.phases.length}</span></h2>
           <ul class="phase-list">${d.phases.map(p => renderPhase(p, d.current_phase)).join('')}</ul>
         </section>
         ${renderImplementation(d)}
@@ -1317,7 +1339,7 @@ async function openArtifact(relPath) {
   const req = ++app.artifactReq;
   const modal = document.getElementById('modal-backdrop');
   document.getElementById('modal-path').textContent = relPath;
-  document.getElementById('modal-body').textContent = 'Cargando…';
+  document.getElementById('modal-body').textContent = 'Loading…';
   modal.classList.add('show');
   try {
     const res = await fetch(`/api/artifact?run=${encodeURIComponent(app.runId)}&rel=${encodeURIComponent(relPath)}`, {cache: 'no-store'});
@@ -1331,7 +1353,7 @@ async function openArtifact(relPath) {
     document.getElementById('modal-body').textContent = text;
   } catch (e) {
     if (req === app.artifactReq) {
-      document.getElementById('modal-body').textContent = 'No se pudo cargar el artefacto: ' + e.message;
+      document.getElementById('modal-body').textContent = 'Could not load the artefact: ' + e.message;
     }
   }
 }
@@ -1357,8 +1379,8 @@ async function boot() {
     await loadRuns();
     await refresh();
   } catch (e) {
-    showBanner('No se pudo cargar el dashboard: ' + e.message);
-    document.getElementById('content').innerHTML = '<div class="card"><div class="empty">No se pudo cargar el dashboard.</div></div>';
+    showBanner('Could not load the dashboard: ' + e.message);
+    document.getElementById('content').innerHTML = '<div class="card"><div class="empty">Could not load the dashboard.</div></div>';
   }
   app.timer = setInterval(() => {
     if (!document.hidden) refresh();
@@ -1483,7 +1505,7 @@ def serve(args):
     host_for_url = "127.0.0.1" if bind_host in ("0.0.0.0", "::") else bind_host
     url = f"http://{host_for_url}:{actual_port}/?run={urllib.parse.quote(default_id)}"
     print(f"Orca Software Factory dashboard: {url}", flush=True)
-    print(f"Run: {default_entry['id']} (Ctrl+C para detener el dashboard)", flush=True)
+    print(f"Run: {default_entry['id']} (Ctrl+C to stop the dashboard)", flush=True)
 
     should_open = args.open
     if should_open is None:
@@ -1498,18 +1520,18 @@ def serve(args):
                     capture_output=True, text=True, timeout=12,
                 )
                 if open_proc.returncode == 0:
-                    print("Abierto en una pestaña del navegador integrado de Orca.", flush=True)
+                    print("Opened in a tab in Orca's embedded browser.", flush=True)
                 else:
                     detail = (open_proc.stderr or open_proc.stdout or "").strip()[:300]
-                    print(f"No se pudo abrir automáticamente en Orca ({detail}). Abre la URL en el navegador.", flush=True)
+                    print(f"Could not open automatically in Orca ({detail}). Open the URL in a browser.", flush=True)
             except Exception as exc:
-                print(f"No se pudo abrir automáticamente en Orca ({exc}). Abre la URL en el navegador.", flush=True)
+                print(f"Could not open automatically in Orca ({exc}). Open the URL in a browser.", flush=True)
         else:
-            print("orca-ide no está disponible; abre la URL en tu navegador.", flush=True)
+            print("orca-ide is unavailable; open the URL in your browser.", flush=True)
     try:
         httpd.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
-        print("\nDashboard detenido.", flush=True)
+        print("\nDashboard stopped.", flush=True)
     finally:
         httpd.server_close()
     return 0

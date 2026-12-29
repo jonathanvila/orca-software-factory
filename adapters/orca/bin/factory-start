@@ -10,17 +10,20 @@ ISSUE=""
 OBJECTIVE=""
 TRACKER=""
 SDD=""
+SDD_ATTACHMENT=""
 START_WORKER=1
 
 usage() {
   cat <<EOF
-Usage: $0 --workdir /path/to/repo --issue ID [--objective TEXT] [--tracker jira|github] [--sdd PATH] [--no-worker]
+Usage: $0 --workdir /path/to/repo --issue ID [--objective TEXT] [--tracker jira|github] [--sdd PATH] [--sdd-attachment NAME] [--no-worker]
 
   --workdir PATH   Working folder of the target git repository (alias: --repo). Its origin remote identifies the SCM repository.
   --issue ID       Issue ID: Jira key (e.g. PROJ-123) or GitHub issue number (e.g. 42 or #42).
   --objective TEXT Optional human-readable objective for the Orca Run. Defaults to the issue title/reference.
   --tracker NAME   Optional explicit issue tracker: jira | github. Inferred from the issue ID when omitted.
   --sdd PATH       Optional SDD Markdown file. Discovered in the working folder when omitted.
+  --sdd-attachment NAME
+                   Optional Jira Markdown attachment name when no local SDD is found.
   --no-worker      Only freeze snapshots and create the Orca Run/state; do not start the coordinator.
 
 By default this single command takes the issue through all workflow phases
@@ -39,6 +42,7 @@ while (($#)); do
     --objective) OBJECTIVE="${2:?missing objective}"; shift 2 ;;
     --tracker) TRACKER="${2:?missing tracker}"; shift 2 ;;
     --sdd) SDD="${2:?missing sdd path}"; shift 2 ;;
+    --sdd-attachment) SDD_ATTACHMENT="${2:?missing SDD attachment name}"; shift 2 ;;
     --no-worker) START_WORKER=0; shift ;;
     -h|--help)
       usage
@@ -81,12 +85,29 @@ fi
 
 NOTIFICATION_PROVIDER_RESOLVED="$(factory_notification_provider)" || exit 2
 
+SDD_MODE="local"
 if [[ -z "$SDD" ]]; then
-  SDD="$(python3 "$ROOT/scripts/find_sdd.py" "$WORKDIR" "$ISSUE_KEY")" || exit 2
+  if SDD="$(python3 "$ROOT/scripts/find_sdd.py" "$WORKDIR" "$ISSUE_KEY" 2>&1)"; then
+    :
+  else
+    FIND_SDD_STATUS=$?
+    FIND_SDD_MESSAGE="$SDD"
+    SDD=""
+    if [[ "$FIND_SDD_STATUS" == "1" && "$TRACKER" == "jira" ]]; then
+      SDD_MODE="jira_attachment"
+    else
+      echo "$FIND_SDD_MESSAGE" >&2
+      exit 2
+    fi
+  fi
 fi
-[[ -f "$SDD" ]] || { echo "SDD not found: $SDD (create it in a conventional path or pass --sdd)" >&2; exit 2; }
-SDD="$(cd "$(dirname "$SDD")" && pwd)/$(basename "$SDD")"
-SDD_SOURCE="$SDD"
+if [[ "$SDD_MODE" == "local" ]]; then
+  [[ -f "$SDD" ]] || { echo "SDD not found: $SDD (create it in a conventional path or pass --sdd)" >&2; exit 2; }
+  SDD="$(cd "$(dirname "$SDD")" && pwd)/$(basename "$SDD")"
+  SDD_SOURCE="$SDD"
+else
+  SDD_SOURCE="$WORKDIR/specs/$ISSUE_KEY/spec.md"
+fi
 
 RUN_DIR="$ROOT/.factory/runs/$SCM_REPO_ID/$ISSUE_KEY"
 if [[ -f "$RUN_DIR/run.json" ]]; then
@@ -110,8 +131,26 @@ ISSUE_URL="$(jq -r '.url // empty' "$ISSUE_JSON")"
 ISSUE_SHA256="$(sha256sum "$ISSUE_SNAPSHOT" | awk '{print $1}')"
 
 SDD_SNAPSHOT="$RUN_DIR/inputs/sdd.md"
-cp "$SDD_SOURCE" "$SDD_SNAPSHOT"
-SDD_SHA256="$(sha256sum "$SDD_SNAPSHOT" | awk '{print $1}')"
+PO_SDD_SNAPSHOT="$RUN_DIR/inputs/po-sdd.md"
+PO_SDD_SHA256=""
+if [[ "$SDD_MODE" == "jira_attachment" ]]; then
+  IMPORT_ARGS=(
+    "$ROOT/scripts/jira_sdd.py" import
+    --issue-json "$ISSUE_JSON"
+    --issue "$ISSUE_KEY"
+    --workdir "$WORKDIR"
+    --run-dir "$RUN_DIR"
+  )
+  [[ -n "$SDD_ATTACHMENT" ]] && IMPORT_ARGS+=(--attachment "$SDD_ATTACHMENT")
+  python3 "${IMPORT_ARGS[@]}"
+  [[ -s "$PO_SDD_SNAPSHOT" ]] || { echo "Imported PO SDD is missing from $PO_SDD_SNAPSHOT" >&2; exit 4; }
+  PO_SDD_SHA256="$(jq -r '.attachment.sha256 // empty' "$RUN_DIR/inputs/sdd-import.json")"
+  [[ -n "$PO_SDD_SHA256" ]] || { echo "Could not read the PO SDD hash from $RUN_DIR/inputs/sdd-import.json" >&2; exit 4; }
+  SDD_SHA256=""
+else
+  cp "$SDD_SOURCE" "$SDD_SNAPSHOT"
+  SDD_SHA256="$(sha256sum "$SDD_SNAPSHOT" | awk '{print $1}')"
+fi
 
 if [[ "$TRACKER" == "github" ]]; then
   ISSUE_REF="#$ISSUE_KEY"
@@ -161,6 +200,9 @@ jq -n \
   --arg sdd_source "$SDD_SOURCE" \
   --arg sdd_snapshot "$SDD_SNAPSHOT" \
   --arg sdd_sha256 "$SDD_SHA256" \
+  --arg sdd_mode "$SDD_MODE" \
+  --arg po_sdd_snapshot "$PO_SDD_SNAPSHOT" \
+  --arg po_sdd_sha256 "$PO_SDD_SHA256" \
   --arg created_at "$(date -Is)" \
   '{
     issue_key: $issue_key,
@@ -182,13 +224,18 @@ jq -n \
     issue_sha256: $issue_sha256,
     sdd_source: $sdd_source,
     sdd_snapshot: $sdd_snapshot,
-    sdd_sha256: $sdd_sha256,
+    sdd_mode: $sdd_mode,
+    sdd_sha256: (if $sdd_mode == "jira_attachment" then null else $sdd_sha256 end),
     runtime: "orca",
     runtime_version: "1.4.319",
     agent_cli: "opencode2",
-    state: "SPEC_VALIDATION",
+    state: (if $sdd_mode == "jira_attachment" then "SDD_DRAFTING" else "SPEC_VALIDATION" end),
     created_at: $created_at
-  }' > "$RUN_DIR/run.json"
+  } + (if $sdd_mode == "jira_attachment" then {
+    sdd_approved_at: null,
+    po_sdd_snapshot: $po_sdd_snapshot,
+    po_sdd_sha256: $po_sdd_sha256
+  } else {} end)' > "$RUN_DIR/run.json"
 
 echo "Created Orca Run $RUN_ID for $ISSUE_REF ($TRACKER) in $SCM_WEB_URL."
 echo "Snapshots frozen in $RUN_DIR/inputs/; run artifacts live in $RUN_DIR/."

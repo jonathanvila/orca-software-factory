@@ -12,17 +12,19 @@ DECISION=""
 ANSWER=""
 ANSWER_FILE=""
 RETRY=0
+REOPEN_SDD=0
 
 usage() {
   cat <<EOF
 Usage: $0 --workdir /path/to/repo --issue ID [--tracker jira|github]
-          [--approve | --reject] [--answer TEXT | --answer-file PATH] [--retry]
+          [--approve | --reject] [--answer TEXT | --answer-file PATH] [--retry] [--reopen-sdd]
 
 Resumes an existing factory run after a human gate, an interruption/restart,
 or a retryable failure. With --approve/--reject or --answer the pending Orca
 decision gate is resolved and the workflow continues. Without a decision, a
 gate already resolved directly in Orca can be picked up; otherwise use --retry
-to retry the current phase after fixing configuration.
+to retry the current phase after fixing configuration. Use --reopen-sdd to
+reopen an approved Jira-attachment SDD before implementation.
 
 Global credentials and provider settings come from config/factory.env (or
 FACTORY_ENV_FILE). There is no per-project configuration.
@@ -39,6 +41,7 @@ while (($#)); do
     --answer) ANSWER="${2:?missing answer}"; shift 2 ;;
     --answer-file) ANSWER_FILE="${2:?missing answer file}"; shift 2 ;;
     --retry) RETRY=1; shift ;;
+    --reopen-sdd) REOPEN_SDD=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -64,5 +67,6 @@ ARGS=(resume --run-dir "$RUN_DIR")
 [[ -n "$ANSWER" ]] && ARGS+=(--answer "$ANSWER")
 [[ -n "$ANSWER_FILE" ]] && ARGS+=(--answer-file "$ANSWER_FILE")
 [[ "$RETRY" == "1" ]] && ARGS+=(--retry)
+[[ "$REOPEN_SDD" == "1" ]] && ARGS+=(--reopen-sdd)
 
 exec python3 "$ROOT/scripts/factory_coordinator.py" "${ARGS[@]}"

@@ -47,6 +47,7 @@ def make_run(base: Path) -> Path:
         "issue_ref": "#1",
         "issue_key": "ACME-1",
         "issue_tracker": "github",
+        "sdd_mode": "local",
         "objective": "Test objective",
         "run_id": "run_dash_1",
         "created_at": "2026-01-01T00:00:00+00:00",
@@ -124,7 +125,11 @@ def test_payload_and_resume_commands(base: Path):
     payload = fd.collect_run_payload(entry_for(run_dir))
     assert payload["status"] == "IN_PROGRESS"
     assert payload["current_phase"] == "spec_validation"
-    phase = payload["phases"][0]
+    drafting = payload["phases"][0]
+    assert drafting["name"] == "sdd_drafting"
+    assert drafting["status"] == "SKIPPED"
+    assert payload["progress"] == int(round(100 / len(fd.PHASES)))
+    phase = next(item for item in payload["phases"] if item["name"] == "spec_validation")
     assert phase["status"] == "RUNNING"
     assert phase["report"]["status"] == "FAIL"
     assert phase["report"]["findings"][0]["severity"] == "critical"
@@ -145,10 +150,10 @@ def test_payload_and_resume_commands(base: Path):
     payload2 = fd.collect_run_payload(entry_for(run_dir))
     assert payload2["pending_gate"]["kind"] == "approval"
     labels = [c["label"] for c in payload2["commands"]]
-    assert "Aprobar" in labels and "Rechazar con motivo" in labels
-    approve_cmd = [c for c in payload2["commands"] if c["label"] == "Aprobar"][0]
+    assert "Approve" in labels and "Reject with reason" in labels
+    approve_cmd = [c for c in payload2["commands"] if c["label"] == "Approve"][0]
     assert "--approve" in approve_cmd["command"]
-    reject_cmd = [c for c in payload2["commands"] if c["label"] == "Rechazar con motivo"][0]
+    reject_cmd = [c for c in payload2["commands"] if c["label"] == "Reject with reason"][0]
     assert "--reject" in reject_cmd["command"] and "--answer" in reject_cmd["command"]
 
     # with a question gate, commands must offer --answer / --answer-file
@@ -156,11 +161,50 @@ def test_payload_and_resume_commands(base: Path):
     write(run_dir / "state.json", state)
     payload3 = fd.collect_run_payload(entry_for(run_dir))
     labels3 = [c["label"] for c in payload3["commands"]]
-    assert "Responder" in labels3
-    answer_cmd = [c for c in payload3["commands"] if c["label"] == "Responder"][0]
+    assert "Answer" in labels3
+    answer_cmd = [c for c in payload3["commands"] if c["label"] == "Answer"][0]
     assert "--answer" in answer_cmd["command"]
-    file_cmd = [c for c in payload3["commands"] if "fichero" in c["label"]][0]
+    file_cmd = [c for c in payload3["commands"] if "file" in c["label"]][0]
     assert "--answer-file" in file_cmd["command"]
+
+
+def test_sdd_drafting_report_and_reopen_command(base: Path):
+    fd._run_orca_json = fake_run_orca_json
+    run_dir = make_run(base)
+    run = json.loads((run_dir / "run.json").read_text())
+    run["sdd_mode"] = "jira_attachment"
+    write(run_dir / "run.json", run)
+    state = json.loads((run_dir / "state.json").read_text())
+    state["current_phase"] = "planning"
+    state["phases"]["planning"] = {
+        "status": "WAITING_APPROVAL", "attempts": [], "failures": 0,
+    }
+    state["pending_gate"] = {
+        "id": "gate_plan", "phase": "planning", "kind": "approval",
+        "question": "Approve the plan?", "options": ["approve", "reject"],
+    }
+    write(run_dir / "state.json", state)
+    write(run_dir / "outputs/sdd_drafting/drafting.json", {
+        "status": "DRAFTED",
+        "summary": "Drafted the SDD",
+        "artifacts": ["sdd-draft.md", "drafting.json"],
+        "evidence": ["Repository inspected"],
+        "questions": [],
+        "proposed_sections": ["Technical proposal"],
+        "open_questions": [],
+    })
+
+    payload = fd.collect_run_payload(entry_for(run_dir))
+    drafting = payload["phases"][0]
+    assert drafting["label"] == "SDD drafting"
+    assert "developer amendment and approval required" in drafting["hint"]
+    assert drafting["report"]["status"] == "DRAFTED"
+    assert drafting["report"]["path"] == "outputs/sdd_drafting/drafting.json"
+    assert any(
+        command["label"] == "Reopen SDD for amendment"
+        and "--reopen-sdd" in command["command"]
+        for command in payload["commands"]
+    )
 
 
 def test_http_endpoints(base: Path):
@@ -227,7 +271,12 @@ def test_http_endpoints(base: Path):
 
 def main():
     import shutil
-    for test in (test_archived_report_discovery, test_payload_and_resume_commands, test_http_endpoints):
+    for test in (
+        test_archived_report_discovery,
+        test_payload_and_resume_commands,
+        test_sdd_drafting_report_and_reopen_command,
+        test_http_endpoints,
+    ):
         base = Path(tempfile.mkdtemp(prefix="factory-dashboard-test-", dir="/tmp/opencode"))
         try:
             test(base)

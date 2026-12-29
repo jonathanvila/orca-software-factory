@@ -153,7 +153,7 @@ def jira_body(description):
     return adf_to_text(description).strip()
 
 
-def fetch_jira(key):
+def jira_auth():
     base_url = os.environ.get("JIRA_BASE_URL", "").rstrip("/")
     token = os.environ.get("JIRA_TOKEN", "")
     if not base_url or not token:
@@ -166,6 +166,11 @@ def fetch_jira(key):
     else:
         authorization = f"Bearer {token}"
     headers = {"Authorization": authorization, "Accept": "application/json"}
+    return base_url, headers
+
+
+def fetch_jira(key):
+    base_url, headers = jira_auth()
 
     issue_key = urllib.parse.quote(key, safe="")
     issue = request_json(f"{base_url}/rest/api/2/issue/{issue_key}", headers)
@@ -223,6 +228,19 @@ def fetch_jira(key):
         "links": links,
         "attachments": [
             item.get("filename")
+            for item in fields.get("attachment") or []
+            if item.get("filename")
+        ],
+        "attachment_details": [
+            {
+                "id": str(item.get("id") or ""),
+                "filename": item.get("filename") or "",
+                "mime_type": item.get("mimeType") or "",
+                "size": item.get("size"),
+                "created": item.get("created"),
+                "author": (item.get("author") or {}).get("displayName"),
+                "content_url": item.get("content"),
+            }
             for item in fields.get("attachment") or []
             if item.get("filename")
         ],
