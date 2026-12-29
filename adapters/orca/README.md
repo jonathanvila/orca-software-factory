@@ -19,13 +19,9 @@ Example for `simple-pos`:
   --workdir ~/workspace/simple-pos \
   --issue 1 \
   --objective "Implement issue 1 and prepare a Merge Request"
-
-./adapters/orca/bin/start-spec-validator \
-  --workdir ~/workspace/simple-pos \
-  --issue 1
 ```
 
-`factory-start`:
+`factory-start` is the single entry point for the validation phase:
 
 1. loads `config/factory.env` (or `FACTORY_ENV_FILE`; process environment overrides file values);
 2. resolves `origin` from the working folder and derives provider, host, repository path and run namespace (`<host>__<path-with-__>`);
@@ -33,9 +29,10 @@ Example for `simple-pos`:
 4. fetches the issue via `scripts/fetch_issue.py` and writes a provider-neutral snapshot (`issue.json`, `issue.md`) into `.factory/runs/<repo-id>/<issue>/inputs/`;
 5. copies the SDD to `inputs/sdd.md` (hashes recorded in `run.json`);
 6. creates an Orca Run and a spec-validation Task whose spec references role instructions, snapshots and output directory by **absolute path** (the worker worktree is the target repo);
-7. refuses to create a second Run for an existing `run.json`.
+7. launches the supervised validation worker automatically (use `--no-worker` to skip this);
+8. refuses to create a second Run for an existing `run.json`.
 
-`start-spec-validator` resolves the same run directory from `--workdir` and `--issue`, verifies the target repo, snapshots and instructions, then starts the worker with `--worktree path:<target-repo>`.
+`start-spec-validator` only retries/relaunches the validation worker if automatic launch failed or `--no-worker` was used. It resolves the same run directory from `--workdir` and `--issue`, verifies the target repo, snapshots and instructions, then starts the worker with `--worktree path:<target-repo>`.
 
 For notifications, `scripts/notify.py` posts to the globally selected provider webhook and emits a JSON receipt (`notification.json`).
 

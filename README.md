@@ -530,8 +530,8 @@ orca-software-factory/
 - configuración global única (`config/factory.env`) con credenciales propias de la fábrica, sin configuración por proyecto;
 - documentación del adaptador Orca;
 - script de preflight;
-- `factory-start`: carga `factory.env`, deriva el repositorio SCM del `origin` del working folder, infiere el tracker a partir del ID de issue, obtiene el snapshot de la issue (Jira REST API v2 o GitHub Issues API), localiza el SDD, congela los snapshots en `.factory/runs/<repo-id>/<issue>/inputs/` y pasa rutas absolutas al worker;
-- `start-spec-validator`: inicia el worker de validación sobre el worktree del repositorio objetivo localizando el Run por working folder + issue;
+- `factory-start`: carga `factory.env`, deriva el repositorio SCM del `origin` del working folder, infiere el tracker a partir del ID de issue, obtiene el snapshot de la issue (Jira REST API v2 o GitHub Issues API), localiza el SDD, congela los snapshots en `.factory/runs/<repo-id>/<issue>/inputs/`, crea el Run/Task y **lanza automáticamente el worker de validación** (con `--no-worker` se puede omitir el lanzamiento);
+- `start-spec-validator`: reintenta o relanza el worker de validación sobre el worktree del repositorio objetivo localizando el Run por working folder + issue;
 - `scripts/notify.py`: envío de notificaciones al proveedor global configurado (`teams` o `google_chat`) con recibo JSON;
 - ejemplo de SDD.
 
@@ -638,9 +638,13 @@ Desde el directorio del repositorio de la fábrica, por ejemplo para `simple-pos
 - `--issue 1` (o `#1`) busca la issue 1 en GitHub Issues del repositorio del `origin`. Para Jira usar `--issue PROJ-123`. `--tracker jira|github` fuerza el tracker.
 - El SDD se busca por convención en el working folder; para `simple-pos` la issue 1 encontraría `docs/specs/001-promo-codes.md`. Si está en otra ruta, pasar `--sdd /ruta/al/spec.md`.
 
-El script valida la configuración global y el repositorio, resuelve el `origin`, descarga la issue con `scripts/fetch_issue.py`, localiza y copia el SDD, y guarda snapshots normalizados y hashes en `.factory/runs/<repo-id>/<issue>/inputs/` (`issue.json`, `issue.md`, `sdd.md`). Después crea el Run y la Task de validación con rutas absolutas a instrucciones, snapshots y directorio de salida. Guarda recibos y `run.json` en la fábrica y se niega a crear un Run duplicado si ya existe `run.json` para ese repositorio e issue.
+El script valida la configuración global y el repositorio, resuelve el `origin`, descarga la issue con `scripts/fetch_issue.py`, localiza y copia el SDD, y guarda snapshots normalizados y hashes en `.factory/runs/<repo-id>/<issue>/inputs/` (`issue.json`, `issue.md`, `sdd.md`). Después crea el Run y la Task de validación con rutas absolutas a instrucciones, snapshots y directorio de salida y **lanza el worker de validación** con `opencode2` sobre el worktree del working folder. Guarda recibos y `run.json` en la fábrica y se niega a crear un Run duplicado si ya existe `run.json` para ese repositorio e issue. Es, por tanto, el único comando necesario para arrancar la fase de validación.
 
-### 14.6 Iniciar el worker de validación
+Con `--no-worker` se preparan solo snapshots, Run y Task sin lanzar el worker; el lanzamiento se puede hacer después con `start-spec-validator`.
+
+### 14.6 Reintentar el worker de validación
+
+Normalmente no hace falta ejecutar este paso: `factory-start` ya lanza el worker. `start-spec-validator` sirve para reintentar el lanzamiento si falló (por ejemplo, porque Orca no estaba disponible) o si se usó `--no-worker`; localiza el mismo Run por working folder + issue y no duplica nada:
 
 ```bash
 ./adapters/orca/bin/start-spec-validator \
@@ -648,7 +652,7 @@ El script valida la configuración global y el repositorio, resuelve el `origin`
   --issue 1
 ```
 
-El worker se lanza con `opencode2`, el worktree del working folder objetivo y el modelo gratuito configurado por defecto en el script. Se puede cambiar mediante:
+El worker usa `opencode2`, el worktree del working folder objetivo y el modelo gratuito configurado por defecto en el script. Se puede cambiar mediante:
 
 ```bash
 FACTORY_SPEC_VALIDATOR_MODEL=opencode/deepseek-v4.1-flash-free \
@@ -676,7 +680,7 @@ El recibo JSON incluye proveedor, estado HTTP, timestamp y hash del payload, sin
 
 ### 14.8 Limitaciones actuales del starter
 
-- Solo está automatizada la primera fase (validación de especificación). El coordinador que ejecuta y reanuda el resto de fases sigue pendiente (ver sección 13).
+- Solo está automatizada la primera fase (validación de especificación): un solo comando (`factory-start`) prepara snapshots, Run, Task y lanza el worker de validación. El coordinador que encadena y reanuda el resto de fases (viabilidad, planificación, implementación, tests, revisión, MR/PR y notificación) sigue pendiente (ver sección 13); `start-spec-validator` existe solo como reintento del lanzamiento de esa primera fase.
 - La descarga de issue y SDD funciona para Jira REST API v2 y GitHub Issues API con un caso básico (descripción, comentarios, etiquetas, enlaces); faltan validaciones en entornos reales (rate limits, paginación completa de Jira, adjuntos, autenticación corporativa).
 - El worker se lanza sobre el checkout del repositorio objetivo; los worktrees dedicados para implementación y el publisher (MR GitLab / PR GitHub) aún no están implementados.
 - La integración del notifier en el flujo orquestado está pendiente; el adaptador `scripts/notify.py` ya está disponible.

@@ -10,19 +10,22 @@ ISSUE=""
 OBJECTIVE=""
 TRACKER=""
 SDD=""
+START_WORKER=1
 
 usage() {
   cat <<EOF
-Usage: $0 --workdir /path/to/repo --issue ID --objective 'Implement issue' [--tracker jira|github] [--sdd PATH]
+Usage: $0 --workdir /path/to/repo --issue ID --objective 'Implement issue' [--tracker jira|github] [--sdd PATH] [--no-worker]
 
   --workdir PATH   Working folder of the target git repository (alias: --repo). Its origin remote identifies the SCM repository.
   --issue ID       Issue ID: Jira key (e.g. PROJ-123) or GitHub issue number (e.g. 42 or #42).
   --objective TEXT Human-readable objective for the Orca Run.
   --tracker NAME   Optional explicit issue tracker: jira | github. Inferred from the issue ID when omitted.
   --sdd PATH       Optional SDD Markdown file. Discovered in the working folder when omitted.
+  --no-worker      Only create snapshots, Run and Task; do not launch the validation worker.
 
-Global credentials and provider settings are read from config/factory.env
-(or FACTORY_ENV_FILE). There is no per-project configuration.
+By default this command prepares the Run and immediately launches the
+spec-validation worker. Global credentials and provider settings are read from
+config/factory.env (or FACTORY_ENV_FILE). There is no per-project configuration.
 EOF
 }
 
@@ -33,6 +36,7 @@ while (($#)); do
     --objective) OBJECTIVE="${2:?missing objective}"; shift 2 ;;
     --tracker) TRACKER="${2:?missing tracker}"; shift 2 ;;
     --sdd) SDD="${2:?missing sdd path}"; shift 2 ;;
+    --no-worker) START_WORKER=0; shift ;;
     -h|--help)
       usage
       exit 0 ;;
@@ -203,4 +207,14 @@ fi
 printf '%s\n' "$TASK_ID" > "$RUN_DIR/spec-validation-task.id"
 echo "Created Orca Run $RUN_ID and spec-validation Task $TASK_ID for $ISSUE_REF ($TRACKER) in $SCM_WEB_URL."
 echo "Snapshots frozen in $RUN_DIR/inputs/; worker output directory is $RUN_DIR/outputs/."
-echo "Next: ./adapters/orca/bin/start-spec-validator --workdir $WORKDIR --issue $ISSUE"
+
+if [[ "$START_WORKER" == "1" ]]; then
+  echo "Launching spec-validation worker..."
+  if ! "$ROOT/adapters/orca/bin/start-spec-validator" --workdir "$WORKDIR" --issue "$ISSUE" --tracker "$TRACKER"; then
+    echo "Run and Task were created, but the validation worker could not be started." >&2
+    echo "Retry the worker launch with: ./adapters/orca/bin/start-spec-validator --workdir $WORKDIR --issue $ISSUE --tracker $TRACKER" >&2
+    exit 6
+  fi
+else
+  echo "Worker not started (--no-worker). Start it later with: ./adapters/orca/bin/start-spec-validator --workdir $WORKDIR --issue $ISSUE --tracker $TRACKER"
+fi
