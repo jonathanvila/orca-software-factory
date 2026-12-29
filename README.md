@@ -500,6 +500,7 @@ orca-software-factory/
 │       └── bin/
 │           ├── factory-start
 │           ├── factory-resume
+│           ├── factory-dashboard
 │           └── start-spec-validator
 ├── config/
 │   └── factory.env.example
@@ -507,12 +508,14 @@ orca-software-factory/
 │   ├── preflight.sh
 │   ├── factory-common.sh
 │   ├── factory_coordinator.py
+│   ├── factory_dashboard.py
 │   ├── publish_scm.py
 │   ├── fetch_issue.py
 │   ├── find_sdd.py
 │   └── notify.py
 ├── tests/
-│   └── test_factory_e2e.py
+│   ├── test_factory_e2e.py
+│   └── test_factory_dashboard.py
 ├── examples/
 │   └── sample-jira-123/
 │       └── spec.md
@@ -728,9 +731,10 @@ El recibo JSON incluye proveedor, estado HTTP, timestamp y hash del payload, sin
 Ejecutar la suite de integración simulada:
 
 ```bash
-python3 -m py_compile scripts/factory_coordinator.py scripts/publish_scm.py scripts/fetch_issue.py scripts/find_sdd.py scripts/notify.py
-bash -n adapters/orca/bin/factory-start adapters/orca/bin/factory-resume adapters/orca/bin/start-spec-validator scripts/factory-common.sh
+python3 -m py_compile scripts/factory_coordinator.py scripts/factory_dashboard.py scripts/publish_scm.py scripts/fetch_issue.py scripts/find_sdd.py scripts/notify.py
+bash -n adapters/orca/bin/factory-start adapters/orca/bin/factory-resume adapters/orca/bin/factory-dashboard adapters/orca/bin/start-spec-validator scripts/factory-common.sh
 python3 tests/test_factory_e2e.py
+python3 tests/test_factory_dashboard.py
 ```
 
 Limitaciones y advertencias antes de producción:
@@ -741,6 +745,31 @@ Limitaciones y advertencias antes de producción:
 - Los workers ejecutan código y tests en el host con los permisos de la fábrica; la allowlist y el rechazo de metacaracteres reducen riesgo, pero no sustituyen un sandbox real.
 - `.factory/runs/` y los worktrees/ramas no se limpian automáticamente; definir retención y backups.
 - La configuración es global por diseño: cambiar `config/factory.env` afecta a todos los repositorios.
+
+### 14.9 Dashboard visual del progreso
+
+`adapters/orca/bin/factory-dashboard` sirve un dashboard web local, de solo lectura, que resume el progreso de las ejecuciones de la fábrica desde los artefactos (`.factory/runs/<repo-id>/<issue>/`) y, de forma best-effort, consulta el estado de los Tasks/Workers de Orca mediante `orca-ide orchestration task-list` / `worker-list`.
+
+Desde el directorio de la fábrica:
+
+```bash
+# todas las ejecuciones; la última se muestra por defecto
+./adapters/orca/bin/factory-dashboard
+# una ejecución concreta
+./adapters/orca/bin/factory-dashboard --run-dir .factory/runs/<repo-id>/<issue>
+# combinado con los argumentos habituales de factory-start/resume
+./adapters/orca/bin/factory-dashboard --workdir ~/workspace/simple-pos --issue 1
+```
+
+Opciones: `--port` (por defecto 8765; `--port 0` elige un puerto libre), `--host`, `--run-dir`, `--workdir`/`--issue`, `--open` (abre la URL en una pestaña del navegador integrado de Orca cuando `orca-ide` está disponible; por defecto se abre solo si la terminal de Orca está activa).
+
+El dashboard muestra: estado global y % de progreso, las fases del flujo con estado, intentos y informes por fase (resumen, hallazgos, preguntas, enlaces al informe), el intento activo con task/dispatch de Orca, los workers y sus estados, artefactos con vista previa, la línea de tiempo de eventos, y para las puertas humanas los comandos `factory-resume` listos para copiar (aprobar/rechazar/responder/reintentar).
+
+Endpoints del servidor local: `/` (UI), `/api/runs`, `/api/state?run=<id>`, `/api/artifact?run=<id>&rel=<ruta>`, `/api/health`.
+
+```bash
+python3 tests/test_factory_dashboard.py   # pruebas del payload y la API
+```
 
 ## 15. Decisiones de diseño tomadas
 

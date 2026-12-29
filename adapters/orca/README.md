@@ -66,6 +66,27 @@ Run status: `python3 scripts/factory_coordinator.py status --run-dir .factory/ru
 
 Run artifacts include `run.json`, `state.json`, `events.jsonl`, `inputs/`, `outputs/<phase>/`, `outputs/history/`, `tasks/`, `receipts/` and `approved/`. Tokens and webhook URLs are never written to artifacts or passed in command-line arguments (push auth uses git config environment variables).
 
+## Dashboard
+
+`adapters/orca/bin/factory-dashboard` (backed by `scripts/factory_dashboard.py`) serves a read-only local web UI with the live progress of factory runs. It reads run artifacts (`run.json`, `state.json`, `events.jsonl`, `inputs/`, `outputs/`, `tasks/`, `receipts/`, `approved/`) and, best-effort, queries `orca-ide orchestration task-list` / `worker-list` for the Orca Run id.
+
+Usage:
+
+```bash
+./adapters/orca/bin/factory-dashboard                        # latest run
+./adapters/orca/bin/factory-dashboard --run-dir .factory/runs/<repo-id>/<issue>
+./adapters/orca/bin/factory-dashboard --workdir ~/workspace/simple-pos --issue 1
+./adapters/orca/bin/factory-dashboard --port 8765 --no-open
+```
+
+Options: `--run-dir`, `--workdir`/`--issue`, `--host`, `--port` (default 8765; `--port 0` picks a free port), `--open`, `--verbose`. When `orca-ide` is on PATH and the `ORCA_TERMINAL_HANDLE` environment variable is set, `--open` (the default in that case) opens the dashboard in a tab of Orca's embedded browser via `orca-ide browser tab create`.
+
+The UI shows global status and progress %, the phase pipeline with per-phase status/attempts/reports (summary, findings, questions, artifact links), the active attempt with its Orca task/dispatch, Orca workers and task states, artifacts, the events timeline, and the copyable `factory-resume` commands for pending human gates (approve/reject/answer/answer-file/retry).
+
+Endpoints: `/` (UI), `/api/runs`, `/api/state?run=<id>`, `/api/artifact?run=<id>&rel=<ruta>`, `/api/health`.
+
+Focused tests: `python3 tests/test_factory_dashboard.py`.
+
 ## Orca CLI facts used
 
 Verified against Orca CLI 1.4.x (`orca-ide`):
@@ -84,3 +105,5 @@ Do not assume the runtime understands `factory-spec/workflows/issue-to-mr.yaml`;
 ## Tests
 
 `python3 tests/test_factory_e2e.py` exercises the flow with a stateful fake `orca-ide`, a real temporary git repo/bare remote and mock HTTP endpoints for GitHub, GitLab, Jira, Google Chat, Teams and Telegram, including human gates, review cycles, test loops, notifications, restarts and idempotency.
+
+`python3 tests/test_factory_dashboard.py` covers the dashboard payload (archived report discovery, phase/report assembly, resume command generation) and its HTTP endpoints.
