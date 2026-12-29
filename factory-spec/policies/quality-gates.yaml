@@ -1,6 +1,6 @@
 gates:
   spec_validation:
-    require: [jira_snapshot, sdd_snapshot, requirement_ids, acceptance_criteria]
+    require: [issue_snapshot, sdd_snapshot, requirement_ids, acceptance_criteria]
   feasibility:
     require: [repository_scan, affected_components, risks, blockers]
   planning:

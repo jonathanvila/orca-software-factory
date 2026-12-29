@@ -1,7 +1,7 @@
 # Software Design Description — {{ISSUE_KEY}}
 
 ## Metadata
-- Jira: {{JIRA_URL}}
+- Issue: {{ISSUE_URL}}
 - Title:
 - Author:
 - Created:

@@ -2,20 +2,42 @@
 
 This directory contains Orca-specific glue. The factory workflow and agent instructions live outside this directory.
 
-## Factory repository vs. target repository
+## Global configuration, multiple projects
 
-This repository is the **factory**: it holds the process definition, agent instructions, contracts, policies and per-run state (`.factory/runs/<ISSUE>/`). It is **not** copied into the application repositories it works on.
+The factory repository holds the process definition, agent instructions, contracts, policies and per-run state (`.factory/runs/<repo-id>/<issue>/`). It is **not** copied into application repositories.
 
-When `factory-start` is called with `--repo /path/to/target-repo`:
+There is **no per-project configuration**. One global `config/factory.env` holds the factory's own service credentials and provider settings:
 
-- the target repository path and the factory root are recorded in `.factory/runs/<ISSUE>/run.json`;
-- the Jira snapshot and SDD are copied into `.factory/runs/<ISSUE>/inputs/` (with SHA-256 hashes recorded);
-- outputs are expected in `.factory/runs/<ISSUE>/outputs/`;
-- the validation Task spec references the role instructions, snapshots and output directory by **absolute path**, because the worker worktree is the target repository.
+- SCM provider is detected from the target working folder's `git origin` remote (`GITHUB_HOST`, `GITLAB_BASE_URL` identify the hosts) and the matching `GITHUB_TOKEN` / `GITLAB_TOKEN` is used.
+- Issue tracker is selected from the issue ID: `PROJ-123` -> Jira (global `JIRA_BASE_URL` / `JIRA_TOKEN` / optional `JIRA_EMAIL`); `42` or `#42` -> GitHub Issues in the GitHub origin repo (global `GITHUB_TOKEN`). `--tracker jira|github` overrides inference.
+- Notification channel is global: `NOTIFICATION_PROVIDER=teams|google_chat` (or inferred when only one webhook is set).
 
-`start-spec-validator` starts the supervised worker with `--worktree path:<target-repo>`. The worker therefore reads/works in the target repository while factory definitions and run artifacts remain in the factory repository.
+Example for `simple-pos`:
 
-One factory checkout can serve multiple target repositories. Each target repository provides its own `specs/<ISSUE>/spec.md` and `specs/<ISSUE>/jira-issue.md` (or custom paths via `--sdd` / `--jira`). Integration settings in `config/factory.env` are still global placeholders for pending connectors; per-target-repository mapping is not implemented yet.
+```bash
+./adapters/orca/bin/factory-start \
+  --workdir ~/workspace/simple-pos \
+  --issue 1 \
+  --objective "Implement issue 1 and prepare a Merge Request"
+
+./adapters/orca/bin/start-spec-validator \
+  --workdir ~/workspace/simple-pos \
+  --issue 1
+```
+
+`factory-start`:
+
+1. loads `config/factory.env` (or `FACTORY_ENV_FILE`; process environment overrides file values);
+2. resolves `origin` from the working folder and derives provider, host, repository path and run namespace (`<host>__<path-with-__>`);
+3. locates the SDD (`--sdd` override, or conventional paths via `scripts/find_sdd.py`);
+4. fetches the issue via `scripts/fetch_issue.py` and writes a provider-neutral snapshot (`issue.json`, `issue.md`) into `.factory/runs/<repo-id>/<issue>/inputs/`;
+5. copies the SDD to `inputs/sdd.md` (hashes recorded in `run.json`);
+6. creates an Orca Run and a spec-validation Task whose spec references role instructions, snapshots and output directory by **absolute path** (the worker worktree is the target repo);
+7. refuses to create a second Run for an existing `run.json`.
+
+`start-spec-validator` resolves the same run directory from `--workdir` and `--issue`, verifies the target repo, snapshots and instructions, then starts the worker with `--worktree path:<target-repo>`.
+
+For notifications, `scripts/notify.py` posts to the globally selected provider webhook and emits a JSON receipt (`notification.json`).
 
 Verified local CLI facts supplied by the operator:
 - Orca IDE 1.4.319
@@ -26,4 +48,4 @@ Verified local CLI facts supplied by the operator:
 - `worker-start` accepts `--task`, `--agent`, `--model`, `--effort`, `--worktree`, `--timeout-ms`, `--run`
 - `gate-create --task --question [--options JSON_ARRAY]`
 
-Do not assume the runtime understands `factory-spec/workflows/jira-to-mr.yaml`; it is interpreted by our coordinator.
+Do not assume the runtime understands `factory-spec/workflows/issue-to-mr.yaml`; it is interpreted by our coordinator.

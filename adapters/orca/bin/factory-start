@@ -2,29 +2,37 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+# shellcheck source=../../../scripts/factory-common.sh
+source "$ROOT/scripts/factory-common.sh"
+
+WORKDIR=""
 ISSUE=""
-REPO=""
 OBJECTIVE=""
+TRACKER=""
 SDD=""
-JIRA=""
 
 usage() {
   cat <<EOF
-Usage: $0 --issue PROJ-123 --repo /path/to/target-repo --objective 'Implement issue' [--sdd PATH] [--jira PATH]
+Usage: $0 --workdir /path/to/repo --issue ID --objective 'Implement issue' [--tracker jira|github] [--sdd PATH]
 
-  --repo   Target application repository (git checkout). The factory repository is $ROOT and is not copied into it.
-  --sdd    SDD Markdown file (default: <repo>/specs/<issue>/spec.md)
-  --jira   Jira issue snapshot file (default: <repo>/specs/<issue>/jira-issue.md)
+  --workdir PATH   Working folder of the target git repository (alias: --repo). Its origin remote identifies the SCM repository.
+  --issue ID       Issue ID: Jira key (e.g. PROJ-123) or GitHub issue number (e.g. 42 or #42).
+  --objective TEXT Human-readable objective for the Orca Run.
+  --tracker NAME   Optional explicit issue tracker: jira | github. Inferred from the issue ID when omitted.
+  --sdd PATH       Optional SDD Markdown file. Discovered in the working folder when omitted.
+
+Global credentials and provider settings are read from config/factory.env
+(or FACTORY_ENV_FILE). There is no per-project configuration.
 EOF
 }
 
 while (($#)); do
   case "$1" in
+    --workdir|--repo) WORKDIR="${2:?missing working folder}"; shift 2 ;;
     --issue) ISSUE="${2:?missing issue}"; shift 2 ;;
-    --repo) REPO="${2:?missing repo}"; shift 2 ;;
     --objective) OBJECTIVE="${2:?missing objective}"; shift 2 ;;
+    --tracker) TRACKER="${2:?missing tracker}"; shift 2 ;;
     --sdd) SDD="${2:?missing sdd path}"; shift 2 ;;
-    --jira) JIRA="${2:?missing jira path}"; shift 2 ;;
     -h|--help)
       usage
       exit 0 ;;
@@ -32,20 +40,48 @@ while (($#)); do
   esac
 done
 
-[[ -n "$ISSUE" && -n "$REPO" && -n "$OBJECTIVE" ]] || { echo "Missing required arguments" >&2; usage >&2; exit 2; }
-[[ -d "$REPO/.git" || -f "$REPO/.git" ]] || { echo "Not a git repository: $REPO" >&2; exit 2; }
-REPO="$(cd "$REPO" && pwd)"
-[[ -n "$SDD" ]] || SDD="$REPO/specs/$ISSUE/spec.md"
-[[ -n "$JIRA" ]] || JIRA="$REPO/specs/$ISSUE/jira-issue.md"
-[[ -f "$SDD" ]] || { echo "SDD not found: $SDD (create it in the target repo or pass --sdd)" >&2; exit 2; }
-[[ -f "$JIRA" ]] || { echo "Jira snapshot not found: $JIRA (create it in the target repo or pass --jira)" >&2; exit 2; }
-SDD="$(cd "$(dirname "$SDD")" && pwd)/$(basename "$SDD")"
-JIRA="$(cd "$(dirname "$JIRA")" && pwd)/$(basename "$JIRA")"
-command -v orca-ide >/dev/null || { echo "orca-ide not found" >&2; exit 127; }
+[[ -n "$WORKDIR" && -n "$ISSUE" && -n "$OBJECTIVE" ]] || { echo "Missing required arguments" >&2; usage >&2; exit 2; }
+command -v git >/dev/null || { echo "git not found" >&2; exit 127; }
 command -v jq >/dev/null || { echo "jq not found" >&2; exit 127; }
+command -v python3 >/dev/null || { echo "python3 not found" >&2; exit 127; }
 command -v sha256sum >/dev/null || { echo "sha256sum not found" >&2; exit 127; }
+command -v orca-ide >/dev/null || { echo "orca-ide not found" >&2; exit 127; }
 
-RUN_DIR="$ROOT/.factory/runs/$ISSUE"
+factory_load_env
+factory_resolve_origin "$WORKDIR"
+WORKDIR="$(cd "$WORKDIR" && pwd)"
+
+factory_normalize_issue "$ISSUE" "$TRACKER"
+TRACKER="$NORMALIZED_TRACKER"
+if [[ "$TRACKER" == "github" ]]; then
+  [[ "$SCM_PROVIDER" == "github" ]] || {
+    echo "GitHub Issues require a GitHub origin; $WORKDIR points to $SCM_PROVIDER ($SCM_WEB_URL)" >&2
+    exit 2
+  }
+  [[ -n "${GITHUB_TOKEN:-}" ]] || { echo "GITHUB_TOKEN is not configured in the environment or config/factory.env" >&2; exit 2; }
+else
+  [[ -n "${JIRA_BASE_URL:-}" && -n "${JIRA_TOKEN:-}" ]] || {
+    echo "Jira tracker requires JIRA_BASE_URL and JIRA_TOKEN in the environment or config/factory.env" >&2
+    exit 2
+  }
+fi
+
+if [[ "$SCM_PROVIDER" == "github" ]]; then
+  [[ -n "${GITHUB_TOKEN:-}" ]] || { echo "GITHUB_TOKEN is required for GitHub repositories" >&2; exit 2; }
+else
+  [[ -n "${GITLAB_TOKEN:-}" ]] || { echo "GITLAB_TOKEN is required for GitLab repositories" >&2; exit 2; }
+fi
+
+NOTIFICATION_PROVIDER_RESOLVED="$(factory_notification_provider)" || exit 2
+
+if [[ -z "$SDD" ]]; then
+  SDD="$(python3 "$ROOT/scripts/find_sdd.py" "$WORKDIR" "$ISSUE_KEY")" || exit 2
+fi
+[[ -f "$SDD" ]] || { echo "SDD not found: $SDD (create it in a conventional path or pass --sdd)" >&2; exit 2; }
+SDD="$(cd "$(dirname "$SDD")" && pwd)/$(basename "$SDD")"
+SDD_SOURCE="$SDD"
+
+RUN_DIR="$ROOT/.factory/runs/$SCM_REPO_ID/$ISSUE_KEY"
 if [[ -f "$RUN_DIR/run.json" ]]; then
   echo "Run record already exists at $RUN_DIR/run.json; refusing to create a duplicate."
   echo "Inspect it and use the recovery/resume procedure."
@@ -53,13 +89,28 @@ if [[ -f "$RUN_DIR/run.json" ]]; then
 fi
 mkdir -p "$RUN_DIR/inputs" "$RUN_DIR/outputs"
 
-# Freeze per-run snapshots inside the factory repository so the target repo is never modified.
+# Fetch the issue from the globally configured tracker and store a provider-neutral snapshot.
+python3 "$ROOT/scripts/fetch_issue.py" \
+  --tracker "$TRACKER" \
+  --issue "$ISSUE_KEY" \
+  --repo "$SCM_PATH" \
+  --output-dir "$RUN_DIR/inputs"
+
+ISSUE_JSON="$RUN_DIR/inputs/issue.json"
+ISSUE_SNAPSHOT="$RUN_DIR/inputs/issue.md"
+[[ -f "$ISSUE_JSON" && -f "$ISSUE_SNAPSHOT" ]] || { echo "Issue snapshot was not created under $RUN_DIR/inputs" >&2; exit 4; }
+ISSUE_URL="$(jq -r '.url // empty' "$ISSUE_JSON")"
+ISSUE_SHA256="$(sha256sum "$ISSUE_SNAPSHOT" | awk '{print $1}')"
+
 SDD_SNAPSHOT="$RUN_DIR/inputs/sdd.md"
-JIRA_SNAPSHOT="$RUN_DIR/inputs/jira-issue.md"
-cp "$SDD" "$SDD_SNAPSHOT"
-cp "$JIRA" "$JIRA_SNAPSHOT"
+cp "$SDD_SOURCE" "$SDD_SNAPSHOT"
 SDD_SHA256="$(sha256sum "$SDD_SNAPSHOT" | awk '{print $1}')"
-JIRA_SHA256="$(sha256sum "$JIRA_SNAPSHOT" | awk '{print $1}')"
+
+if [[ "$TRACKER" == "github" ]]; then
+  ISSUE_REF="#$ISSUE_KEY"
+else
+  ISSUE_REF="$ISSUE_KEY"
+fi
 
 RUN_JSON="$(orca-ide orchestration run-create --objective "$OBJECTIVE" --json)"
 printf '%s\n' "$RUN_JSON" > "$RUN_DIR/run-create-receipt.json"
@@ -74,26 +125,48 @@ if [[ -z "$RUN_ID" ]]; then
 fi
 
 jq -n \
-  --arg issue_key "$ISSUE" \
+  --arg issue_key "$ISSUE_KEY" \
+  --arg issue_ref "$ISSUE_REF" \
+  --arg issue_tracker "$TRACKER" \
+  --arg issue_url "$ISSUE_URL" \
   --arg run_id "$RUN_ID" \
   --arg objective "$OBJECTIVE" \
-  --arg repository "$REPO" \
+  --arg repository "$WORKDIR" \
   --arg factory_root "$ROOT" \
+  --arg scm_provider "$SCM_PROVIDER" \
+  --arg scm_host "$SCM_HOST" \
+  --arg scm_repository "$SCM_PATH" \
+  --arg scm_web_url "$SCM_WEB_URL" \
+  --arg base_branch "${DEFAULT_BASE_BRANCH:-main}" \
+  --arg notification_provider "$NOTIFICATION_PROVIDER_RESOLVED" \
+  --arg issue_json "$ISSUE_JSON" \
+  --arg issue_snapshot "$ISSUE_SNAPSHOT" \
+  --arg issue_sha256 "$ISSUE_SHA256" \
+  --arg sdd_source "$SDD_SOURCE" \
   --arg sdd_snapshot "$SDD_SNAPSHOT" \
   --arg sdd_sha256 "$SDD_SHA256" \
-  --arg jira_snapshot "$JIRA_SNAPSHOT" \
-  --arg jira_sha256 "$JIRA_SHA256" \
   --arg created_at "$(date -Is)" \
   '{
     issue_key: $issue_key,
+    issue_ref: $issue_ref,
+    issue_tracker: $issue_tracker,
+    issue_url: $issue_url,
     run_id: $run_id,
     objective: $objective,
     repository: $repository,
     factory_root: $factory_root,
+    scm_provider: $scm_provider,
+    scm_host: $scm_host,
+    scm_repository: $scm_repository,
+    scm_web_url: $scm_web_url,
+    base_branch: $base_branch,
+    notification_provider: $notification_provider,
+    issue_json: $issue_json,
+    issue_snapshot: $issue_snapshot,
+    issue_sha256: $issue_sha256,
+    sdd_source: $sdd_source,
     sdd_snapshot: $sdd_snapshot,
     sdd_sha256: $sdd_sha256,
-    jira_snapshot: $jira_snapshot,
-    jira_sha256: $jira_sha256,
     runtime: "orca",
     runtime_version: "1.4.319",
     agent_cli: "opencode2",
@@ -105,19 +178,20 @@ PROMPT_FILE="$ROOT/factory-spec/agents/spec-validator.md"
 OUTPUT_DIR="$RUN_DIR/outputs"
 TASK_SPEC="$(cat <<EOF
 Role: spec_validator
-Issue: $ISSUE
-Objective: Validate the Jira issue definition and its linked Markdown SDD.
+Issue: $ISSUE_REF
+Issue tracker: $TRACKER
+Objective: Validate the issue definition and its linked Markdown SDD.
 Factory repository: $ROOT
-Target repository: $REPO
+Target repository: $WORKDIR
 Role instructions: $PROMPT_FILE
-Jira snapshot: $JIRA_SNAPSHOT
+Issue snapshot: $ISSUE_SNAPSHOT
 SDD snapshot: $SDD_SNAPSHOT
 Output directory: $OUTPUT_DIR
-Instructions: Read the role instructions file above, then validate the Jira snapshot and SDD snapshot. Do not implement code or modify either snapshot. Write validation_report.json and questions.md into the output directory above, not into the target repository. Return PASS, QUESTIONS or FAIL with the required evidence.
+Instructions: Read the role instructions file above, then validate the issue snapshot and SDD snapshot. Do not implement code or modify either snapshot. Write validation_report.json and questions.md into the output directory above, not into the target repository. Return PASS, QUESTIONS or FAIL with the required evidence.
 Required evidence: validation report and questions (if any), with requirement and acceptance-criteria traceability.
 EOF
 )"
-TASK_JSON="$(orca-ide orchestration task-create --spec "$TASK_SPEC" --task-title "$ISSUE spec validation" --run "$RUN_ID" --json)"
+TASK_JSON="$(orca-ide orchestration task-create --spec "$TASK_SPEC" --task-title "$ISSUE_REF spec validation" --run "$RUN_ID" --json)"
 printf '%s\n' "$TASK_JSON" > "$RUN_DIR/task-create-receipt.json"
 TASK_ID="$(printf '%s' "$TASK_JSON" | jq -r '.task.id // .taskId // .id // empty')"
 if [[ -z "$TASK_ID" ]]; then
@@ -127,6 +201,6 @@ if [[ -z "$TASK_ID" ]]; then
 fi
 
 printf '%s\n' "$TASK_ID" > "$RUN_DIR/spec-validation-task.id"
-echo "Created Orca Run $RUN_ID and spec-validation Task $TASK_ID for target repository $REPO."
+echo "Created Orca Run $RUN_ID and spec-validation Task $TASK_ID for $ISSUE_REF ($TRACKER) in $SCM_WEB_URL."
 echo "Snapshots frozen in $RUN_DIR/inputs/; worker output directory is $RUN_DIR/outputs/."
-echo "Next: start the supervised validation worker with ./adapters/orca/bin/start-spec-validator $ISSUE"
+echo "Next: ./adapters/orca/bin/start-spec-validator --workdir $WORKDIR --issue $ISSUE"

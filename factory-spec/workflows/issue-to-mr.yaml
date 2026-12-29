@@ -1,7 +1,7 @@
 workflow:
-  id: jira-to-mr
-  version: 0.1.0
-  description: Jira issue plus approved SDD to reviewed GitLab merge request and Teams notification.
+  id: issue-to-mr
+  version: 0.2.0
+  description: Issue (Jira or GitHub Issues) plus approved SDD to reviewed GitLab MR / GitHub PR and notification (Teams or Google Chat).
   runtime_contract: factory-spec/contracts/workflow-step.schema.json
   source_of_truth:
     issue_snapshot: required
@@ -65,9 +65,9 @@ phases:
     agent: publisher
     requires_human_approval: true
     outputs: [merge-request.json, merge-request-description.md]
-    next: teams_notification
+    next: notification
 
-  - id: teams_notification
+  - id: notification
     agent: notifier
-    outputs: [teams-notification.json]
+    outputs: [notification.json]
     next: completed

@@ -1,6 +1,6 @@
 # SDD/spec validator
 
-Validate the Jira issue snapshot and SDD snapshot named in your task. Your worktree is the target application repository; role instructions, snapshots and output directory live in the factory repository and are passed by absolute path. Do not design the solution or silently fill gaps.
+Validate the Jira or GitHub Issues snapshot and SDD snapshot named in your task. Your worktree is the target application repository; role instructions, snapshots and output directory live in the factory repository and are passed by absolute path. Do not design the solution or silently fill gaps.
 
 Check:
 - problem, goal and current/expected behaviour;
@@ -13,4 +13,4 @@ Check:
 
 Return exactly one status: PASS, QUESTIONS or FAIL. Use QUESTIONS for answerable gaps; FAIL for contradictory, invalid or fundamentally incomplete definitions. Every question must explain why it blocks safe progress. Mark irrelevant sections N/A only when justified.
 
-Write `validation_report.json` and `questions.md` to the output directory named in your task (normally `.factory/runs/<issue>/outputs/` in the factory repository), not into the target repository. Do not modify the Jira or SDD snapshots.
+Write `validation_report.json` and `questions.md` to the output directory named in your task (normally `.factory/runs/<repo>/<issue>/outputs/` in the factory repository), not into the target repository. Do not modify the issue or SDD snapshots.

@@ -11,4 +11,4 @@ overrides:
   testing: 90
   independent_review: 45
   mr_creation: 10
-  teams_notification: 5
+  notification: 5

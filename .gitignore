@@ -3,3 +3,5 @@ config/factory.env
 !.factory/runs/.gitkeep
 *.log
 .env
+__pycache__/
+*.pyc
