@@ -2342,24 +2342,36 @@ The implementation model is {developer_model}; state model/provider identity exa
         provider = os.environ.get("NOTIFICATION_PROVIDER", "").strip()
         teams = os.environ.get("TEAMS_WEBHOOK_URL", "").strip()
         chat = os.environ.get("GOOGLE_CHAT_WEBHOOK_URL", "").strip()
+        telegram_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+        telegram_chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+        configured = []
+        if teams:
+            configured.append("teams")
+        if chat:
+            configured.append("google_chat")
+        if telegram_token or telegram_chat:
+            configured.append("telegram")
         if not provider:
-            if teams and chat:
+            if len(configured) > 1:
                 raise CoordinatorError(
-                    "Both TEAMS_WEBHOOK_URL and GOOGLE_CHAT_WEBHOOK_URL are set; set NOTIFICATION_PROVIDER."
+                    "Multiple notification channels configured (" + ", ".join(configured) +
+                    "); set NOTIFICATION_PROVIDER."
                 )
-            if teams:
-                provider = "teams"
-            elif chat:
-                provider = "google_chat"
+            if configured:
+                provider = configured[0]
         if not provider:
             raise CoordinatorError(
-                "No notification channel configured. Set NOTIFICATION_PROVIDER and its webhook URL in config/factory.env."
+                "No notification channel configured. Set NOTIFICATION_PROVIDER and its settings in config/factory.env."
             )
         if provider == "teams" and not teams:
             raise CoordinatorError("NOTIFICATION_PROVIDER=teams requires TEAMS_WEBHOOK_URL")
         if provider == "google_chat" and not chat:
             raise CoordinatorError("NOTIFICATION_PROVIDER=google_chat requires GOOGLE_CHAT_WEBHOOK_URL")
-        if provider not in ("teams", "google_chat"):
+        if provider == "telegram" and not (telegram_token and telegram_chat):
+            raise CoordinatorError(
+                "NOTIFICATION_PROVIDER=telegram requires TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
+            )
+        if provider not in ("teams", "google_chat", "telegram"):
             raise CoordinatorError(f"Unsupported NOTIFICATION_PROVIDER: {provider}")
         return provider
 

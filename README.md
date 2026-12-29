@@ -196,9 +196,9 @@ La estimación de revisión no es una medición objetiva. Debe ser un rango razo
 
 Antes de crear el MR/PR, se comprueba si ya existe uno para esa issue/rama para evitar duplicados.
 
-### Fase 8 — Notificación (Microsoft Teams o Google Chat)
+### Fase 8 — Notificación (Microsoft Teams, Google Chat o Telegram)
 
-Cuando el MR/PR está creado, se envía una notificación al canal global configurado (`NOTIFICATION_PROVIDER=teams|google_chat`) con:
+Cuando el MR/PR está creado, se envía una notificación al canal global configurado (`NOTIFICATION_PROVIDER=teams|google_chat|telegram`) con:
 - referencia de la issue;
 - título y URL del MR/PR;
 - resumen breve;
@@ -585,7 +585,7 @@ Todos los proyectos viven en los mismos recursos y la fábrica usa sus propias c
 
 - **Repositorio SCM:** se deriva del `origin` del working folder (se admiten URLs HTTPS, SSH y scp-like). El host debe coincidir con `GITHUB_HOST` (por defecto `github.com`) o con el host de `GITLAB_BASE_URL`; la ruta del proyecto se obtiene del remoto y se usa el token global del proveedor (`GITHUB_TOKEN` o `GITLAB_TOKEN`). De ahí sale también el `<repo-id>` del directorio de ejecución (`<host>__<ruta-con-__>`), que evita colisiones entre repos con el mismo número de issue.
 - **Issue tracker:** se infiere del ID de issue. Una clave Jira (`PROJ-123`) usa la configuración global de Jira (`JIRA_BASE_URL`, `JIRA_TOKEN`, `JIRA_EMAIL` opcional); no hace falta project key. Un número (`42` o `#42`) usa GitHub Issues en el repositorio GitHub del `origin` con `GITHUB_TOKEN`. Se puede forzar con `--tracker jira|github`.
-- **Notificación:** proveedor global `NOTIFICATION_PROVIDER=teams|google_chat`; si se omite, se infiere cuando solo hay un webhook configurado.
+- **Notificación:** proveedor global `NOTIFICATION_PROVIDER=teams|google_chat|telegram`; si se omite, se infiere cuando solo hay un canal configurado. Telegram funciona con cuenta personal usando un bot de BotFather (`TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`).
 - **Alcance de la ejecución:** validación, viabilidad, planificación y revisión usan el working folder objetivo; la implementación se ejecuta en un worktree dedicado creado por Orca (`factory/<issue>-<run>`), donde el coordinador captura commits/diff y ejecuta los tests aprobados. Las instrucciones de rol, snapshots y directorio de salida se pasan por ruta absoluta, porque el worktree no contiene `factory-spec/`.
 
 No copies `factory-spec/` ni `adapters/` en el repositorio objetivo.
@@ -607,8 +607,10 @@ Variables globales principales:
 | `GITLAB_TOKEN`, `GITLAB_BASE_URL` | Credencial de servicio de GitLab y URL base de la instancia GitLab |
 | `JIRA_BASE_URL`, `JIRA_TOKEN` | Instancia Jira global y credencial de servicio |
 | `JIRA_EMAIL` | Opcional: si está definido se usa Basic auth (`email:token`, típico de Jira Cloud); si no, Bearer (PAT en Jira Server/Data Center) |
-| `NOTIFICATION_PROVIDER` | `teams` o `google_chat` |
+| `NOTIFICATION_PROVIDER` | `teams`, `google_chat` o `telegram` |
 | `TEAMS_WEBHOOK_URL`, `GOOGLE_CHAT_WEBHOOK_URL` | Webhooks de notificación (el del proveedor seleccionado) |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Credenciales del bot y chat de destino para Telegram |
+| `TELEGRAM_API_BASE_URL` | Opcional: override del endpoint de la Bot API (`https://api.telegram.org`) |
 | `DEFAULT_BASE_BRANCH` | Rama base por defecto (`main`) |
 | `FACTORY_MAX_PHASE_ATTEMPTS`, `FACTORY_MAX_REVIEW_CYCLES` | Límites de reintentos y ciclos de revisión |
 | `FACTORY_BACKOFF_SECONDS` | Backoff entre reintentos, p. ej. `10,30,90` |
@@ -701,7 +703,15 @@ Cuando el coordinador se detiene mostrará el estado y los comandos exactos. En 
 
 ### 14.7 Notificaciones
 
-La fase de notificación es automática tras publicar el MR/PR. El adaptador `scripts/notify.py` usa el proveedor global configurado (`teams` o `google_chat`), escribe el recibo en `outputs/notification/notification.json` y evita reenvíos si ya existe un recibo 2xx. También se puede invocar manualmente:
+La fase de notificación es automática tras publicar el MR/PR. El adaptador `scripts/notify.py` usa el proveedor global configurado (`teams`, `google_chat` o `telegram`), escribe el recibo en `outputs/notification/notification.json` y evita reenvíos si ya existe un recibo 2xx.
+
+Para Telegram (válido con cuenta personal):
+
+1. En Telegram, habla con `@BotFather`, ejecuta `/newbot` y copia el token en `TELEGRAM_BOT_TOKEN`.
+2. Envía un mensaje al bot (o añádelo a un grupo) y obtén tu chat ID, por ejemplo con `curl -s "https://api.telegram.org/bot<TOKEN>/getUpdates"` buscando `chat.id`.
+3. Pon `TELEGRAM_CHAT_ID=<id>` y `NOTIFICATION_PROVIDER=telegram` en `config/factory.env`.
+
+El token y el chat ID no se escriben en los recibos ni en los artefactos de la ejecución. También se puede invocar `notify.py` manualmente:
 
 ```bash
 python3 scripts/notify.py \
@@ -725,7 +735,7 @@ python3 tests/test_factory_e2e.py
 
 Limitaciones y advertencias antes de producción:
 
-- La suite usa Orca simulado, git real local y servidores HTTP simulados para GitHub/GitLab/Jira/Teams/Google Chat. Hay que validar credenciales, permisos, rate limits, proxies y respuestas reales de cada proveedor.
+- La suite usa Orca simulado, git real local y servidores HTTP simulados para GitHub/GitLab/Jira/Teams/Google Chat/Telegram. Hay que validar credenciales, permisos, rate limits, proxies y respuestas reales de cada proveedor.
 - Un `origin` GitLab no soporta GitHub Issues; usar una issue Jira.
 - La espera humana no caduca ni escala automáticamente (la política de 72 h es orientativa); requiere un mecanismo externo si se desea.
 - Los workers ejecutan código y tests en el host con los permisos de la fábrica; la allowlist y el rechazo de metacaracteres reducen riesgo, pero no sustituyen un sandbox real.
@@ -768,7 +778,7 @@ Viabilidad, planificación, aprobación, worktrees, implementación y tests. **I
 Reviewer separado, trazabilidad de requisitos, findings y ciclos de corrección limitados. **Implementado.**
 
 ### Hito 5 — Integraciones
-Jira/GitHub Issues, GitLab/GitHub y Teams/Google Chat con credenciales de mínimo privilegio e idempotencia. **Implementado con pruebas simuladas; pendiente validación real.**
+Jira/GitHub Issues, GitLab/GitHub y Teams/Google Chat/Telegram con credenciales de mínimo privilegio e idempotencia. **Implementado con pruebas simuladas; pendiente validación real.**
 
 ### Hito 6 — Endurecimiento
 Recuperación tras reinicios, logs de eventos, controles de seguridad y pruebas de fallos. **Implementado en lo funcional; pendiente observabilidad agregada, sandbox y retención.**

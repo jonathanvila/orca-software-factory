@@ -10,7 +10,7 @@ There is **no per-project configuration**. One global `config/factory.env` holds
 
 - SCM provider is detected from the target working folder's `git origin` remote (`GITHUB_HOST`, `GITLAB_BASE_URL` identify the hosts) and the matching `GITHUB_TOKEN` / `GITLAB_TOKEN` is used.
 - Issue tracker is selected from the issue ID: `PROJ-123` -> Jira (global `JIRA_BASE_URL` / `JIRA_TOKEN` / optional `JIRA_EMAIL`); `42` or `#42` -> GitHub Issues in the GitHub origin repo (global `GITHUB_TOKEN`). `--tracker jira|github` overrides inference. GitLab origins have no GitHub Issues, so use a Jira issue.
-- Notification channel is global: `NOTIFICATION_PROVIDER=teams|google_chat` (or inferred when only one webhook is set).
+- Notification channel is global: `NOTIFICATION_PROVIDER=teams|google_chat|telegram` (or inferred when only one channel is configured). Telegram uses `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` and works with a personal account; optional `TELEGRAM_API_BASE_URL` overrides the Bot API root.
 - Runtime tuning (retries, backoff, timeouts, test allowlist, git author, model overrides) is documented in `config/factory.env.example`.
 
 Example:
@@ -83,4 +83,4 @@ Do not assume the runtime understands `factory-spec/workflows/issue-to-mr.yaml`;
 
 ## Tests
 
-`python3 tests/test_factory_e2e.py` exercises the flow with a stateful fake `orca-ide`, a real temporary git repo/bare remote and mock HTTP endpoints for GitHub, GitLab, Jira, Google Chat and Teams, including human gates, review cycles, test loops, notifications, restarts and idempotency.
+`python3 tests/test_factory_e2e.py` exercises the flow with a stateful fake `orca-ide`, a real temporary git repo/bare remote and mock HTTP endpoints for GitHub, GitLab, Jira, Google Chat, Teams and Telegram, including human gates, review cycles, test loops, notifications, restarts and idempotency.

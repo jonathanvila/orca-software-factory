@@ -152,17 +152,21 @@ factory_normalize_issue() {
 }
 
 # Resolve and validate the global notification provider.
-# Prints: teams, google_chat, or empty when notifications are not configured.
+# Prints: teams, google_chat, telegram, or empty when notifications are not configured.
 factory_notification_provider() {
   local provider="${NOTIFICATION_PROVIDER:-}"
   if [[ -z "$provider" ]]; then
-    if [[ -n "${TEAMS_WEBHOOK_URL:-}" && -n "${GOOGLE_CHAT_WEBHOOK_URL:-}" ]]; then
-      echo "Both TEAMS_WEBHOOK_URL and GOOGLE_CHAT_WEBHOOK_URL are set; set NOTIFICATION_PROVIDER to teams or google_chat." >&2
+    local -a configured=()
+    [[ -n "${TEAMS_WEBHOOK_URL:-}" ]] && configured+=("teams")
+    [[ -n "${GOOGLE_CHAT_WEBHOOK_URL:-}" ]] && configured+=("google_chat")
+    if [[ -n "${TELEGRAM_BOT_TOKEN:-}" || -n "${TELEGRAM_CHAT_ID:-}" ]]; then
+      configured+=("telegram")
+    fi
+    if [[ ${#configured[@]} -gt 1 ]]; then
+      echo "Multiple notification channels configured (${configured[*]}); set NOTIFICATION_PROVIDER." >&2
       return 1
-    elif [[ -n "${TEAMS_WEBHOOK_URL:-}" ]]; then
-      provider="teams"
-    elif [[ -n "${GOOGLE_CHAT_WEBHOOK_URL:-}" ]]; then
-      provider="google_chat"
+    elif [[ ${#configured[@]} -eq 1 ]]; then
+      provider="${configured[0]}"
     fi
   fi
 
@@ -174,8 +178,14 @@ factory_notification_provider() {
       google_chat)
         [[ -n "${GOOGLE_CHAT_WEBHOOK_URL:-}" ]] || { echo "NOTIFICATION_PROVIDER=google_chat requires GOOGLE_CHAT_WEBHOOK_URL" >&2; return 1; }
         ;;
+      telegram)
+        [[ -n "${TELEGRAM_BOT_TOKEN:-}" && -n "${TELEGRAM_CHAT_ID:-}" ]] || {
+          echo "NOTIFICATION_PROVIDER=telegram requires TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID" >&2
+          return 1
+        }
+        ;;
       *)
-        echo "Unsupported NOTIFICATION_PROVIDER: $provider (use teams or google_chat)" >&2
+        echo "Unsupported NOTIFICATION_PROVIDER: $provider (use teams, google_chat or telegram)" >&2
         return 1
         ;;
     esac

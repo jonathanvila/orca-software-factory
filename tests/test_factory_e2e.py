@@ -441,13 +441,17 @@ class MockServer:
                     }
                     parent.mrs.append(mr)
                     self.send_json(201, mr)
-                elif path in ("/googlechat", "/teams"):
+                elif path in ("/googlechat", "/teams") or (
+                    path.startswith("/bot") and path.endswith("/sendMessage")
+                ):
                     if parent.fail_notification_times > 0:
                         parent.fail_notification_times -= 1
                         self.send_json(500, {"error": "simulated webhook failure"})
                     else:
                         if path == "/teams":
                             self.send_json(200, "1")
+                        elif path.startswith("/bot"):
+                            self.send_json(200, {"ok": True, "result": {"message_id": 42}})
                         else:
                             self.send_json(200, {"name": "spaces/AAA/messages/msg-1"})
                 else:
@@ -563,7 +567,7 @@ def scenario_env(name, scenario=None, config_extra=None, origin_url="https://git
             k: v for k, v in os.environ.items()
             if not k.startswith((
                 "GITHUB_", "GITLAB_", "JIRA_", "NOTIFICATION_", "TEAMS_", "GOOGLE_",
-                "FACTORY_", "FAKE_ORCA_", "GIT_CONFIG_",
+                "TELEGRAM_", "FACTORY_", "FAKE_ORCA_", "GIT_CONFIG_",
             ))
         }
         env.update({
@@ -840,6 +844,41 @@ def test_teams_notification_payload():
         assert receipt["provider"] == "teams" and receipt["http_status"] == 200
 
 
+def test_telegram_notification_payload():
+    # Telegram is inferred when it is the only configured channel and needs no
+    # NOTIFICATION_PROVIDER; token and chat id must never leak into artifacts.
+    config_extra = {
+        "NOTIFICATION_PROVIDER": None,
+        "GOOGLE_CHAT_WEBHOOK_URL": None,
+        "TELEGRAM_BOT_TOKEN": "123456:test-secret-token",
+        "TELEGRAM_CHAT_ID": "987654321",
+        "TELEGRAM_API_BASE_URL": "http://127.0.0.1:{port}",
+    }
+    with scenario_env("telegram", config_extra=config_extra) as c:
+        start(c)
+        resume(c, "--approve")
+        out = resume(c, "--approve")
+        assert "Status: COMPLETED" in out.stdout, out.stdout
+        run_json = _load_json(c["run_dir"] / "run.json")
+        assert run_json["notification_provider"] == "telegram"
+        posts = [
+            r for r in c["server"].requests
+            if r[0] == "POST" and r[1] == "/bot123456:test-secret-token/sendMessage"
+        ]
+        assert len(posts) == 1
+        payload = posts[0][3]
+        assert payload["chat_id"] == "987654321"
+        assert "pull/1" in payload["text"]
+        receipt_path = c["run_dir"] / "outputs/notification/notification.json"
+        receipt = _load_json(receipt_path)
+        assert receipt["provider"] == "telegram" and receipt["http_status"] == 200
+        assert json.loads(receipt["response"])["message_id"] == 42
+        receipt_raw = receipt_path.read_text()
+        assert "test-secret-token" not in receipt_raw
+        assert "987654321" not in receipt_raw
+        assert "test-secret-token" not in (c["run_dir"] / "state.json").read_text()
+
+
 def test_gitlab_merge_request():
     # Start the server first so the GitLab origin and API base share its port.
     server = MockServer()
@@ -901,7 +940,7 @@ def test_gitlab_merge_request():
             k: v for k, v in os.environ.items()
             if not k.startswith((
                 "GITHUB_", "GITLAB_", "JIRA_", "NOTIFICATION_", "TEAMS_", "GOOGLE_",
-                "FACTORY_", "FAKE_ORCA_", "GIT_CONFIG_",
+                "TELEGRAM_", "FACTORY_", "FAKE_ORCA_", "GIT_CONFIG_",
             ))
         }
         env.update({
@@ -1090,6 +1129,7 @@ def main():
         test_mr_rejection_blocks_publication,
         test_notification_retry_is_idempotent_for_publication,
         test_teams_notification_payload,
+        test_telegram_notification_payload,
         test_gitlab_merge_request,
         test_jira_issue_to_github_pr,
         test_sdd_change_blocks_implementation,
