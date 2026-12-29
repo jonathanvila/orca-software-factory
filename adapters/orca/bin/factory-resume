@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+# shellcheck source=../../../scripts/factory-common.sh
+source "$ROOT/scripts/factory-common.sh"
+
+WORKDIR=""
+ISSUE=""
+TRACKER=""
+DECISION=""
+ANSWER=""
+ANSWER_FILE=""
+RETRY=0
+
+usage() {
+  cat <<EOF
+Usage: $0 --workdir /path/to/repo --issue ID [--tracker jira|github]
+          [--approve | --reject] [--answer TEXT | --answer-file PATH] [--retry]
+
+Resumes an existing factory run after a human gate, an interruption/restart,
+or a retryable failure. With --approve/--reject or --answer the pending Orca
+decision gate is resolved and the workflow continues. Without a decision, a
+gate already resolved directly in Orca can be picked up; otherwise use --retry
+to retry the current phase after fixing configuration.
+
+Global credentials and provider settings come from config/factory.env (or
+FACTORY_ENV_FILE). There is no per-project configuration.
+EOF
+}
+
+while (($#)); do
+  case "$1" in
+    --workdir|--repo) WORKDIR="${2:?missing working folder}"; shift 2 ;;
+    --issue) ISSUE="${2:?missing issue}"; shift 2 ;;
+    --tracker) TRACKER="${2:?missing tracker}"; shift 2 ;;
+    --approve) DECISION="approve"; shift ;;
+    --reject) DECISION="reject"; shift ;;
+    --answer) ANSWER="${2:?missing answer}"; shift 2 ;;
+    --answer-file) ANSWER_FILE="${2:?missing answer file}"; shift 2 ;;
+    --retry) RETRY=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+[[ -n "$WORKDIR" && -n "$ISSUE" ]] || { echo "Missing required arguments" >&2; usage >&2; exit 2; }
+command -v git >/dev/null || { echo "git not found" >&2; exit 127; }
+command -v python3 >/dev/null || { echo "python3 not found" >&2; exit 127; }
+
+factory_load_env
+factory_resolve_origin "$WORKDIR"
+WORKDIR="$(cd "$WORKDIR" && pwd)"
+factory_normalize_issue "$ISSUE" "$TRACKER"
+
+RUN_DIR="$ROOT/.factory/runs/$SCM_REPO_ID/$ISSUE_KEY"
+[[ -f "$RUN_DIR/run.json" ]] || {
+  echo "No run record found at $RUN_DIR/run.json. Start a new run with factory-start." >&2
+  exit 2
+}
+
+ARGS=(resume --run-dir "$RUN_DIR")
+[[ -n "$DECISION" ]] && ARGS+=(--decision "$DECISION")
+[[ -n "$ANSWER" ]] && ARGS+=(--answer "$ANSWER")
+[[ -n "$ANSWER_FILE" ]] && ARGS+=(--answer-file "$ANSWER_FILE")
+[[ "$RETRY" == "1" ]] && ARGS+=(--retry)
+
+exec python3 "$ROOT/scripts/factory_coordinator.py" "${ARGS[@]}"

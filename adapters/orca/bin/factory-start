@@ -14,18 +14,21 @@ START_WORKER=1
 
 usage() {
   cat <<EOF
-Usage: $0 --workdir /path/to/repo --issue ID --objective 'Implement issue' [--tracker jira|github] [--sdd PATH] [--no-worker]
+Usage: $0 --workdir /path/to/repo --issue ID [--objective TEXT] [--tracker jira|github] [--sdd PATH] [--no-worker]
 
   --workdir PATH   Working folder of the target git repository (alias: --repo). Its origin remote identifies the SCM repository.
   --issue ID       Issue ID: Jira key (e.g. PROJ-123) or GitHub issue number (e.g. 42 or #42).
-  --objective TEXT Human-readable objective for the Orca Run.
+  --objective TEXT Optional human-readable objective for the Orca Run. Defaults to the issue title/reference.
   --tracker NAME   Optional explicit issue tracker: jira | github. Inferred from the issue ID when omitted.
   --sdd PATH       Optional SDD Markdown file. Discovered in the working folder when omitted.
-  --no-worker      Only create snapshots, Run and Task; do not launch the validation worker.
+  --no-worker      Only freeze snapshots and create the Orca Run/state; do not start the coordinator.
 
-By default this command prepares the Run and immediately launches the
-spec-validation worker. Global credentials and provider settings are read from
-config/factory.env (or FACTORY_ENV_FILE). There is no per-project configuration.
+By default this single command takes the issue through all workflow phases
+(validation, feasibility, planning + human approval, implementation, testing,
+independent review, human-approved MR/PR publication and notification), pausing
+at human gates and resuming with factory-resume. Global credentials and provider
+settings are read from config/factory.env (or FACTORY_ENV_FILE). There is no
+per-project configuration.
 EOF
 }
 
@@ -44,7 +47,7 @@ while (($#)); do
   esac
 done
 
-[[ -n "$WORKDIR" && -n "$ISSUE" && -n "$OBJECTIVE" ]] || { echo "Missing required arguments" >&2; usage >&2; exit 2; }
+[[ -n "$WORKDIR" && -n "$ISSUE" ]] || { echo "Missing required arguments" >&2; usage >&2; exit 2; }
 command -v git >/dev/null || { echo "git not found" >&2; exit 127; }
 command -v jq >/dev/null || { echo "jq not found" >&2; exit 127; }
 command -v python3 >/dev/null || { echo "python3 not found" >&2; exit 127; }
@@ -116,12 +119,21 @@ else
   ISSUE_REF="$ISSUE_KEY"
 fi
 
+if [[ -z "$OBJECTIVE" ]]; then
+  ISSUE_TITLE="$(jq -r '.title // empty' "$ISSUE_JSON")"
+  if [[ -n "$ISSUE_TITLE" ]]; then
+    OBJECTIVE="Deliver $ISSUE_REF: $ISSUE_TITLE"
+  else
+    OBJECTIVE="Deliver $ISSUE_REF"
+  fi
+fi
+
 RUN_JSON="$(orca-ide orchestration run-create --objective "$OBJECTIVE" --json)"
 printf '%s\n' "$RUN_JSON" > "$RUN_DIR/run-create-receipt.json"
 
 # Orca JSON response shape can vary by receipt/version. Preserve the full receipt,
 # and require operator confirmation of the run ID rather than guessing a field.
-RUN_ID="$(printf '%s' "$RUN_JSON" | jq -r '.run.id // .runId // .id // empty')"
+RUN_ID="$(printf '%s' "$RUN_JSON" | jq -r '.result.runId // .run.id // .runId // .result.run.id // .id // empty')"
 if [[ -z "$RUN_ID" ]]; then
   echo "Could not safely extract Run ID. Full receipt saved to $RUN_DIR/run-create-receipt.json" >&2
   echo "Inspect the receipt, then record run_id in $RUN_DIR/run.json manually." >&2
@@ -178,43 +190,13 @@ jq -n \
     created_at: $created_at
   }' > "$RUN_DIR/run.json"
 
-PROMPT_FILE="$ROOT/factory-spec/agents/spec-validator.md"
-OUTPUT_DIR="$RUN_DIR/outputs"
-TASK_SPEC="$(cat <<EOF
-Role: spec_validator
-Issue: $ISSUE_REF
-Issue tracker: $TRACKER
-Objective: Validate the issue definition and its linked Markdown SDD.
-Factory repository: $ROOT
-Target repository: $WORKDIR
-Role instructions: $PROMPT_FILE
-Issue snapshot: $ISSUE_SNAPSHOT
-SDD snapshot: $SDD_SNAPSHOT
-Output directory: $OUTPUT_DIR
-Instructions: Read the role instructions file above, then validate the issue snapshot and SDD snapshot. Do not implement code or modify either snapshot. Write validation_report.json and questions.md into the output directory above, not into the target repository. Return PASS, QUESTIONS or FAIL with the required evidence.
-Required evidence: validation report and questions (if any), with requirement and acceptance-criteria traceability.
-EOF
-)"
-TASK_JSON="$(orca-ide orchestration task-create --spec "$TASK_SPEC" --task-title "$ISSUE_REF spec validation" --run "$RUN_ID" --json)"
-printf '%s\n' "$TASK_JSON" > "$RUN_DIR/task-create-receipt.json"
-TASK_ID="$(printf '%s' "$TASK_JSON" | jq -r '.task.id // .taskId // .id // empty')"
-if [[ -z "$TASK_ID" ]]; then
-  echo "Task created or outcome unknown, but task ID could not be extracted." >&2
-  echo "Inspect $RUN_DIR/task-create-receipt.json before retrying." >&2
-  exit 5
-fi
-
-printf '%s\n' "$TASK_ID" > "$RUN_DIR/spec-validation-task.id"
-echo "Created Orca Run $RUN_ID and spec-validation Task $TASK_ID for $ISSUE_REF ($TRACKER) in $SCM_WEB_URL."
-echo "Snapshots frozen in $RUN_DIR/inputs/; worker output directory is $RUN_DIR/outputs/."
+echo "Created Orca Run $RUN_ID for $ISSUE_REF ($TRACKER) in $SCM_WEB_URL."
+echo "Snapshots frozen in $RUN_DIR/inputs/; run artifacts live in $RUN_DIR/."
+python3 "$ROOT/scripts/factory_coordinator.py" init --run-dir "$RUN_DIR"
 
 if [[ "$START_WORKER" == "1" ]]; then
-  echo "Launching spec-validation worker..."
-  if ! "$ROOT/adapters/orca/bin/start-spec-validator" --workdir "$WORKDIR" --issue "$ISSUE" --tracker "$TRACKER"; then
-    echo "Run and Task were created, but the validation worker could not be started." >&2
-    echo "Retry the worker launch with: ./adapters/orca/bin/start-spec-validator --workdir $WORKDIR --issue $ISSUE --tracker $TRACKER" >&2
-    exit 6
-  fi
+  exec python3 "$ROOT/scripts/factory_coordinator.py" run --run-dir "$RUN_DIR"
 else
-  echo "Worker not started (--no-worker). Start it later with: ./adapters/orca/bin/start-spec-validator --workdir $WORKDIR --issue $ISSUE --tracker $TRACKER"
+  echo "Coordinator not started (--no-worker)."
+  echo "Resume with: ./adapters/orca/bin/factory-resume --workdir $WORKDIR --issue $ISSUE --tracker $TRACKER"
 fi

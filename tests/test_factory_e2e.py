@@ -1,0 +1,1113 @@
+#!/usr/bin/env python3
+"""End-to-end tests for the one-command factory workflow using a fake Orca CLI.
+
+These tests use a mock HTTP server for GitHub/Jira/GitLab/notification
+endpoints, a real temporary git repository, a local bare remote (wired via git
+insteadOf), and a stateful fake `orca-ide` that simulates supervised workers
+writing phase artifacts and modifying the implementation worktree.
+"""
+
+import contextlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+FACTORY_REPO = Path(__file__).resolve().parent.parent
+
+FAKE_ORCA = r'''#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+
+STATE = Path(os.environ["FAKE_ORCA_STATE"])
+SCENARIO_PATH = Path(os.environ.get("FAKE_ORCA_SCENARIO", str(STATE) + ".scenario"))
+STATE.parent.mkdir(parents=True, exist_ok=True)
+if STATE.is_file():
+    data = json.loads(STATE.read_text())
+else:
+    data = {"tasks": {}, "dispatches": {}, "gates": {}, "worktrees": [], "seq": 0}
+try:
+    scenario = json.loads(SCENARIO_PATH.read_text()) if SCENARIO_PATH.is_file() else {}
+except Exception:
+    scenario = {}
+
+
+def save():
+    STATE.write_text(json.dumps(data, indent=2))
+
+
+def save_scenario():
+    SCENARIO_PATH.write_text(json.dumps(scenario, indent=2))
+
+
+def next_id(prefix):
+    data["seq"] = int(data.get("seq", 0)) + 1
+    return f"{prefix}_{data['seq']}"
+
+
+def out(obj, code=0):
+    print(json.dumps(obj))
+    sys.exit(code)
+
+
+args = sys.argv[1:]
+# Top-level worktree/repo commands
+if args[:1] == ["worktree"] and len(args) > 1 and args[1] == "ps":
+    target = os.environ.get("FAKE_ORCA_TARGET", "")
+    wts = []
+    if target:
+        wts.append({"path": target, "worktreeId": "main", "branch": "refs/heads/main"})
+    wts.extend(data.get("worktrees", []))
+    out({"ok": True, "result": {"worktrees": wts}})
+if args[:1] == ["repo"] and len(args) > 1 and args[1] == "add":
+    out({"ok": True, "result": {"added": True}})
+if args[:1] == ["worktree"] and len(args) > 1 and args[1] == "create":
+    def opt(name, default=None):
+        return args[args.index(name) + 1] if name in args else default
+    repo = opt("--repo", "").replace("path:", "")
+    name = opt("--name")
+    branch = opt("--branch")
+    base = opt("--base-branch", "main")
+    wt_path = Path(os.environ["FAKE_ORCA_WORKTREES"]) / name
+    if not wt_path.exists():
+        wt_path.parent.mkdir(parents=True, exist_ok=True)
+        exists = subprocess.run(
+            ["git", "-C", repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"]
+        ).returncode == 0
+        cmd = ["git", "-C", repo, "worktree", "add"]
+        if exists:
+            cmd += [str(wt_path), branch]
+        else:
+            cmd += ["-b", branch, str(wt_path), base]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            out({"ok": False, "error": {"code": "worktree_failed", "message": r.stderr}}, 1)
+    wt = {"path": str(wt_path), "branch": f"refs/heads/{branch}", "id": f"wt_{name}"}
+    data.setdefault("worktrees", [])
+    if not any(w.get("path") == str(wt_path) for w in data["worktrees"]):
+        data["worktrees"].append(wt)
+    save()
+    out({"ok": True, "result": {"worktree": wt}})
+
+if args[:1] != ["orchestration"]:
+    out({"ok": False, "error": {"code": "invalid_argument", "message": f"unsupported args {args}"}}, 2)
+
+cmd = args[1] if len(args) > 1 else ""
+rest = args[2:]
+
+
+def opt(name, default=None):
+    return rest[rest.index(name) + 1] if name in rest else default
+
+
+if cmd == "run-create":
+    out({"ok": True, "result": {"runId": "run_test_001", "objective": opt("--objective", "")}})
+
+if cmd == "task-create":
+    title = opt("--task-title", "task")
+    spec_file = opt("--spec-file")
+    spec = Path(spec_file).read_text() if spec_file else opt("--spec", "")
+    tid = next_id("task")
+    data["tasks"][tid] = {
+        "id": tid, "task_title": title, "display_name": title, "spec": spec,
+        "status": "ready", "result": None,
+        "created_at": f"2026-01-01T00:00:{int(data.get('seq', 0)) % 60:02d}",
+    }
+    save()
+    out({"ok": True, "result": {"taskId": tid, "status": "ready"}})
+
+if cmd == "task-list":
+    tasks = list(data["tasks"].values())
+    out({"ok": True, "result": {"tasks": tasks, "runId": opt("--run", "run_test_001")}})
+
+if cmd == "worker-start":
+    tid = opt("--task")
+    worktree = (opt("--worktree") or "").replace("path:", "")
+    model = opt("--model", "")
+    did = next_id("ctx")
+    data["dispatches"][did] = {
+        "dispatchId": did, "taskId": tid, "model": model, "worktree": worktree,
+        "state": "working", "polls": 0,
+    }
+    data["tasks"][tid]["status"] = "dispatched"
+    save()
+    out({"ok": True, "result": {"dispatchId": did, "taskId": tid, "state": "ready"}})
+
+if cmd == "dispatch-show":
+    tid = opt("--task")
+    matches = [d for d in data["dispatches"].values() if d["taskId"] == tid]
+    if not matches:
+        out({"ok": False, "error": {"code": "not_found", "message": "no dispatch"}}, 1)
+    out({"ok": True, "result": {"dispatchId": matches[-1]["dispatchId"], "taskId": tid}})
+
+if cmd == "worker-list":
+    out({"ok": True, "result": {"workers": list(data["dispatches"].values())}})
+
+if cmd == "worker-show":
+    did = opt("--dispatch")
+    d = data["dispatches"].get(did)
+    if not d:
+        out({"ok": False, "error": {"code": "not_found", "message": "no dispatch"}}, 1)
+    if d["state"] == "working":
+        d["polls"] = int(d.get("polls", 0)) + 1
+        tid = d["taskId"]
+        task = data["tasks"][tid]
+        try:
+            scenario = json.loads(SCENARIO_PATH.read_text()) if SCENARIO_PATH.is_file() else {}
+        except Exception:
+            scenario = {}
+        phase = None
+        odir = None
+        spec = task["spec"]
+        for line in spec.splitlines():
+            if line.startswith("Phase: "):
+                phase = line.split(": ", 1)[1].strip()
+            elif line.startswith("Output directory: "):
+                odir = Path(line.split(": ", 1)[1].strip())
+        if phase is None or odir is None:
+            raise RuntimeError("worker spec is missing Phase or Output directory")
+        if scenario.get("hold_phase") == phase:
+            save()
+            out({"ok": True, "result": {"dispatchId": did, "taskId": d["taskId"], "state": "working"}})
+        odir.mkdir(parents=True, exist_ok=True)
+
+        def write_json(name, obj):
+            (odir / name).write_text(json.dumps(obj, indent=2))
+
+        if scenario.get("fail_worker_phase") == phase:
+            task["status"] = "failed"
+            task["result"] = json.dumps({
+                "provenance": "worker_report", "outcome": "failed",
+                "body": "simulated worker failure",
+            })
+            d["state"] = "failed"
+            save()
+            out({"ok": True, "result": {
+                "dispatchId": did, "taskId": d["taskId"], "state": "failed",
+            }})
+        qphase = scenario.get("questions_phase")
+        if phase == "spec_validation":
+            if qphase == phase and "Human answers to previous questions" not in spec:
+                write_json("validation_report.json", {
+                    "status": "QUESTIONS", "summary": "Need clarification",
+                    "artifacts": ["validation_report.json", "questions.md"],
+                    "evidence": ["issue snapshot checked"],
+                    "questions": [{"id": "Q1", "question": "Which behavior?", "blocking": True}],
+                    "requirements": [], "acceptance_criteria": [],
+                })
+                (odir / "questions.md").write_text("# Questions\n\n1. Which behavior?\n")
+            else:
+                write_json("validation_report.json", {
+                    "status": "PASS", "summary": "Spec valid",
+                    "artifacts": ["validation_report.json", "questions.md"],
+                    "evidence": ["issue and SDD snapshots reviewed"], "questions": [],
+                    "requirements": [{"id": "R1", "description": "Implement feature"}],
+                    "acceptance_criteria": [
+                        {"id": "AC1", "requirement_id": "R1", "criterion": "tests pass"}
+                    ],
+                })
+                (odir / "questions.md").write_text("# Questions\n\nNone.\n")
+        elif phase == "feasibility":
+            (odir / "feasibility-report.md").write_text("# Feasibility\n\nPASS.\n")
+            write_json("feasibility.json", {
+                "status": "PASS", "summary": "Feasible",
+                "artifacts": ["feasibility-report.md", "feasibility.json"],
+                "evidence": ["app.txt and tests inspected"], "questions": [],
+                "repository_scan": "Scanned repository files",
+                "affected_components": ["app.txt"], "risks": ["Low risk"], "blockers": [],
+            })
+        elif phase == "planning":
+            (odir / "technical-plan.md").write_text("# Technical plan\n\n1. Update app.txt\n")
+            write_json("plan.json", {
+                "status": "READY", "summary": "Update app.txt to feature",
+                "artifacts": ["technical-plan.md", "plan.json"],
+                "evidence": ["plan derived from SDD"], "questions": [],
+                "implementation_steps": ["Update app.txt"],
+                "test_plan": "Run unittest suite",
+                "test_commands": ["python3 -m unittest discover -s tests"],
+                "rollback_or_migration_plan": "Revert the branch commit",
+                "requirements_traceability": [{"requirement": "R1", "steps": [1]}],
+            })
+        elif phase == "implementation":
+            n = int(scenario.get("impl_runs", 0)) + 1
+            scenario["impl_runs"] = n
+            save_scenario()
+            if not scenario.get("implementation_no_change"):
+                wt = Path(d["worktree"])
+                if n <= int(scenario.get("impl_wrong_times", 0)):
+                    content = "broken\n"
+                elif "## Feedback that must be addressed" in spec or "CHANGES_REQUESTED" in spec:
+                    content = "feature fixed\n"
+                else:
+                    content = "feature\n"
+                (wt / "app.txt").write_text(content)
+            (odir / "implementation-report.md").write_text("# Implementation report\n\nUpdated app.txt.\n")
+            write_json("changed-files.json", {
+                "status": "DONE", "summary": "Updated app.txt",
+                "artifacts": ["implementation-report.md", "changed-files.json"],
+                "evidence": ["app.txt updated"], "questions": [],
+                "changed_files": ["app.txt"],
+            })
+        elif phase == "independent_review":
+            left = int(scenario.get("review_changes_left", 0))
+            if left > 0:
+                scenario["review_changes_left"] = left - 1
+                save_scenario()
+                write_json("review.json", {
+                    "status": "CHANGES_REQUESTED", "summary": "Fix requested",
+                    "artifacts": ["review-report.md", "review.json"],
+                    "evidence": ["diff inspected"], "questions": [],
+                    "reviewer": {
+                        "model": d.get("model"),
+                        "provider": str(d.get("model", "")).split("/")[0],
+                    },
+                    "requirement_traceability": [{"requirement": "R1", "status": "needs fix"}],
+                    "findings": [{
+                        "severity": "high", "file": "app.txt", "line": 1,
+                        "description": "Needs fix", "required_change": "Update app.txt",
+                    }],
+                })
+                (odir / "review-report.md").write_text("# Review\n\nChanges requested.\n")
+            else:
+                write_json("review.json", {
+                    "status": "APPROVED", "summary": "Approved",
+                    "artifacts": ["review-report.md", "review.json"],
+                    "evidence": ["diff and tests verified"], "questions": [],
+                    "reviewer": {
+                        "model": d.get("model"),
+                        "provider": str(d.get("model", "")).split("/")[0],
+                    },
+                    "requirement_traceability": [{"requirement": "R1", "status": "covered"}],
+                    "findings": [],
+                })
+                (odir / "review-report.md").write_text("# Review\n\nApproved.\n")
+        else:
+            raise RuntimeError(f"unknown phase {phase}")
+        task["status"] = "completed"
+        task["result"] = json.dumps({
+            "provenance": "worker_report", "outcome": "succeeded",
+            "body": f"{phase} simulated done",
+        })
+        d["state"] = "succeeded"
+        save()
+    out({"ok": True, "result": {"dispatchId": did, "taskId": d["taskId"], "state": d["state"]}})
+
+if cmd == "worker-stop":
+    did = opt("--dispatch")
+    if did in data["dispatches"]:
+        data["dispatches"][did]["state"] = "stopped"
+        save()
+    out({"ok": True, "result": {"stopped": True}})
+
+if cmd == "gate-create":
+    task = opt("--task", "")
+    q = opt("--question", "")
+    options = json.loads(opt("--options", "[]"))
+    gid = next_id("gate")
+    data["gates"][gid] = {
+        "id": gid, "gateId": gid, "taskId": task, "question": q,
+        "options": options, "status": "pending", "resolution": None,
+    }
+    save()
+    out({"ok": True, "result": {"gateId": gid, "id": gid}})
+
+if cmd == "gate-list":
+    out({"ok": True, "result": {"gates": list(data["gates"].values())}})
+
+if cmd == "gate-resolve":
+    gid = opt("--id")
+    res = opt("--resolution", "")
+    g = data["gates"].get(gid)
+    if not g:
+        out({"ok": False, "error": {"code": "not_found", "message": "gate not found"}}, 1)
+    g["status"] = "resolved"
+    g["resolution"] = res
+    save()
+    out({"ok": True, "result": {"id": gid, "status": "resolved", "resolution": res}})
+
+out({"ok": False, "error": {"code": "invalid_argument", "message": f"unknown orchestration command {cmd}"}}, 2)
+'''
+
+
+class MockServer:
+    def __init__(self, fail_notification_times=0):
+        self.log = []
+        self.requests = []
+        self.prs = []
+        self.mrs = []
+        self.fail_notification_times = fail_notification_times
+        self.issues = {
+            "1": {
+                "title": "Add feature", "state": "open",
+                "html_url": "https://github.com/acme/widgets/issues/1",
+                "user": {"login": "alice"}, "assignees": [],
+                "labels": [{"name": "feature"}],
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-02T00:00:00Z",
+                "body": "Implement feature in app.txt",
+            }
+        }
+        self.jira_issue = {
+            "key": "PROJ-123",
+            "fields": {
+                "summary": "Add feature",
+                "description": "Implement feature in app.txt",
+                "status": {"name": "Open"},
+                "issuetype": {"name": "Story"},
+                "priority": {"name": "High"},
+                "reporter": {"displayName": "Alice"},
+                "labels": ["feature"],
+                "issuelinks": [],
+                "attachment": [],
+                "created": "2026-01-01T00:00:00.000+0000",
+                "updated": "2026-01-02T00:00:00.000+0000",
+            },
+        }
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def send_json(self, code, obj):
+                body = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                parent.requests.append(("GET", self.path, dict(self.headers)))
+                path = urllib.parse.urlsplit(self.path).path
+                if path.startswith("/repos/acme/widgets/issues/") and path.endswith("/comments"):
+                    self.send_json(200, [{
+                        "user": {"login": "bob"},
+                        "created_at": "2026-01-03T00:00:00Z",
+                        "body": "Please proceed",
+                    }])
+                elif path.startswith("/repos/acme/widgets/issues/"):
+                    num = path.rsplit("/", 1)[-1]
+                    if num in parent.issues:
+                        self.send_json(200, parent.issues[num])
+                    else:
+                        self.send_json(404, {"message": "not found"})
+                elif path == "/repos/acme/widgets/pulls":
+                    self.send_json(200, parent.prs)
+                elif path.startswith("/api/v4/projects/") and path.endswith("/merge_requests"):
+                    self.send_json(200, parent.mrs)
+                elif path == "/rest/api/2/issue/PROJ-123":
+                    self.send_json(200, parent.jira_issue)
+                elif path == "/rest/api/2/issue/PROJ-123/comment":
+                    self.send_json(200, {"values": [], "total": 0})
+                else:
+                    self.send_json(404, {"message": f"not found {path}"})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode()
+                try:
+                    body = json.loads(raw) if raw else {}
+                except Exception:
+                    body = raw
+                parent.requests.append(("POST", self.path, dict(self.headers), body))
+                path = urllib.parse.urlsplit(self.path).path
+                if path == "/repos/acme/widgets/pulls":
+                    num = len(parent.prs) + 1
+                    pr = {
+                        "number": num,
+                        "html_url": f"https://github.com/acme/widgets/pull/{num}",
+                        "title": body.get("title"), "state": "open",
+                        "head": {"ref": body.get("head")},
+                        "base": {"ref": body.get("base")},
+                    }
+                    parent.prs.append(pr)
+                    self.send_json(201, pr)
+                elif path.startswith("/api/v4/projects/") and path.endswith("/merge_requests"):
+                    iid = len(parent.mrs) + 1
+                    mr = {
+                        "iid": iid, "id": 100 + iid,
+                        "web_url": f"https://gitlab.example/acme/widgets/-/merge_requests/{iid}",
+                        "title": body.get("title"), "state": "opened",
+                        "source_branch": body.get("source_branch"),
+                        "target_branch": body.get("target_branch"),
+                    }
+                    parent.mrs.append(mr)
+                    self.send_json(201, mr)
+                elif path in ("/googlechat", "/teams"):
+                    if parent.fail_notification_times > 0:
+                        parent.fail_notification_times -= 1
+                        self.send_json(500, {"error": "simulated webhook failure"})
+                    else:
+                        if path == "/teams":
+                            self.send_json(200, "1")
+                        else:
+                            self.send_json(200, {"name": "spaces/AAA/messages/msg-1"})
+                else:
+                    self.send_json(404, {"message": f"not found {path}"})
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+
+
+def run_cmd(cmd, cwd, env, check=True, timeout=120):
+    proc = subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True, timeout=timeout)
+    if check and proc.returncode != 0:
+        print("FAILED CMD:", cmd)
+        print("STDOUT:", proc.stdout)
+        print("STDERR:", proc.stderr)
+        raise AssertionError(f"command failed rc={proc.returncode}: {cmd}")
+    return proc
+
+
+def _save_json(path, obj):
+    Path(path).write_text(json.dumps(obj, indent=2))
+
+
+def _load_json(path):
+    return json.loads(Path(path).read_text())
+
+
+def wait_for(predicate, timeout=10, interval=0.05, description="condition"):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(interval)
+    raise AssertionError(f"timed out waiting for {description}")
+
+
+@contextlib.contextmanager
+def scenario_env(name, scenario=None, config_extra=None, origin_url="https://github.com/acme/widgets.git",
+                 issue="1", fail_notification_times=0, sdd_rel="docs/specs/001-feature.md"):
+    server = MockServer(fail_notification_times=fail_notification_times)
+    base = Path(tempfile.mkdtemp(prefix=f"factory-{name}-", dir="/tmp/opencode"))
+    try:
+        factory = base / "factory"
+        factory.mkdir()
+        for item in ["adapters", "scripts", "factory-spec", "config"]:
+            shutil.copytree(FACTORY_REPO / item, factory / item)
+        for rel in ["adapters/orca/bin/factory-start", "adapters/orca/bin/factory-resume",
+                    "adapters/orca/bin/start-spec-validator"]:
+            (factory / rel).chmod(0o755)
+        for rel in ["scripts/factory_coordinator.py", "scripts/publish_scm.py",
+                    "scripts/fetch_issue.py", "scripts/find_sdd.py", "scripts/notify.py"]:
+            (factory / rel).chmod(0o755)
+        bin_dir = base / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "orca-ide"
+        fake.write_text(FAKE_ORCA)
+        fake.chmod(0o755)
+        orca_state = base / "orca-state.json"
+        scenario_file = base / "scenario.json"
+        _save_json(scenario_file, scenario or {})
+
+        config = {
+            "GITHUB_TOKEN": "test-gh-token",
+            "GITHUB_HOST": "github.com",
+            "GITHUB_API_URL": "http://127.0.0.1:{port}",
+            "GITLAB_TOKEN": "test-gl-token",
+            "GITLAB_BASE_URL": "https://gitlab.example",
+            "JIRA_BASE_URL": "http://127.0.0.1:{port}",
+            "JIRA_TOKEN": "test-jira-token",
+            "NOTIFICATION_PROVIDER": "google_chat",
+            "GOOGLE_CHAT_WEBHOOK_URL": "http://127.0.0.1:{port}/googlechat",
+            "DEFAULT_BASE_BRANCH": "main",
+            "FACTORY_POLL_INTERVAL_SECONDS": "0.01",
+            "FACTORY_BACKOFF_SECONDS": "0",
+            "FACTORY_PHASE_TIMEOUT_SECONDS": "20",
+        }
+        for key, value in (config_extra or {}).items():
+            if value is None:
+                config.pop(key, None)
+            else:
+                config[key] = value
+        env_file = factory / "config" / "factory.env"
+        env_file.write_text("\n".join(
+            f"{key}={str(value).replace('{port}', str(server.port))}"
+            for key, value in config.items()
+        ) + "\n")
+
+        target = base / "widgets"
+        run_cmd(["git", "init", "-q", "-b", "main", str(target)], cwd=base, env=os.environ)
+        run_cmd(["git", "-C", str(target), "remote", "add", "origin", origin_url],
+                cwd=base, env=os.environ)
+        sdd_path = target / sdd_rel
+        sdd_path.parent.mkdir(parents=True, exist_ok=True)
+        sdd_path.write_text("# Spec 001\n\nFR-1: app.txt contains feature.\n")
+        (target / "app.txt").write_text("base\n")
+        (target / "tests").mkdir()
+        (target / "tests/test_app.py").write_text(
+            "import unittest\nfrom pathlib import Path\n\nclass T(unittest.TestCase):\n"
+            "    def test_feature(self):\n"
+            "        self.assertIn('feature', Path('app.txt').read_text())\n"
+        )
+        run_cmd(["git", "-C", str(target), "add", "."], cwd=base, env=os.environ)
+        run_cmd(["git", "-C", str(target), "-c", "user.name=T", "-c", "user.email=t@e",
+                 "commit", "-qm", "init"], cwd=base, env=os.environ)
+        bare = base / "remote.git"
+        run_cmd(["git", "init", "-q", "--bare", str(bare)], cwd=base, env=os.environ)
+
+        env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith((
+                "GITHUB_", "GITLAB_", "JIRA_", "NOTIFICATION_", "TEAMS_", "GOOGLE_",
+                "FACTORY_", "FAKE_ORCA_", "GIT_CONFIG_",
+            ))
+        }
+        env.update({
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "FACTORY_ENV_FILE": str(env_file),
+            "FAKE_ORCA_STATE": str(orca_state),
+            "FAKE_ORCA_SCENARIO": str(scenario_file),
+            "FAKE_ORCA_TARGET": str(target),
+            "FAKE_ORCA_WORKTREES": str(base / "worktrees"),
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"url.file://{bare}.insteadOf",
+            "GIT_CONFIG_VALUE_0": origin_url,
+        })
+        # Run namespace is derived from the origin host/repo, not the protocol.
+        parsed = urllib.parse.urlsplit(origin_url)
+        host = parsed.hostname or parsed.netloc
+        path = parsed.path.strip("/")
+        if path.endswith(".git"):
+            path = path[:-4]
+        # Match factory-common.sh: host is without port; GitLab/GitHub path as-is.
+        repo_id = f"{host.lower()}__{path.replace('/', '__')}"
+        run_dir = factory / ".factory" / "runs" / repo_id / issue.replace("#", "")
+        ctx = {
+            "base": base, "factory": factory, "target": target, "bare": bare,
+            "env": env, "server": server, "run_dir": run_dir, "issue": issue,
+            "orca_state": orca_state, "scenario_file": scenario_file,
+            "sdd_path": sdd_path, "config": config,
+        }
+        yield ctx
+    finally:
+        server.close()
+        if not os.environ.get("FACTORY_TEST_KEEP"):
+            shutil.rmtree(base, ignore_errors=True)
+
+
+def start(c, *extra, check=True):
+    # Deliberately omit --objective: workdir + issue must be sufficient.
+    cmd = [
+        "adapters/orca/bin/factory-start",
+        "--workdir", str(c["target"]), "--issue", c["issue"],
+    ] + list(extra)
+    return run_cmd(cmd, cwd=c["factory"], env=c["env"], check=check)
+
+
+def resume(c, *args, check=True):
+    cmd = [
+        "adapters/orca/bin/factory-resume",
+        "--workdir", str(c["target"]), "--issue", c["issue"],
+    ] + list(args)
+    return run_cmd(cmd, cwd=c["factory"], env=c["env"], check=check)
+
+
+def state(c):
+    return _load_json(c["run_dir"] / "state.json")
+
+
+def orca_state(c):
+    p = c["orca_state"]
+    return _load_json(p) if Path(p).is_file() else {"tasks": {}, "dispatches": {}}
+
+
+def scenario_state(c):
+    return _load_json(c["scenario_file"])
+
+
+def update_scenario(c, **changes):
+    sc = scenario_state(c)
+    for key, value in changes.items():
+        if value is None:
+            sc.pop(key, None)
+        else:
+            sc[key] = value
+    _save_json(c["scenario_file"], sc)
+
+
+def test_happy_path():
+    with scenario_env("happy") as c:
+        out = start(c)
+        assert "WAITING_FOR_HUMAN (planning / approval)" in out.stdout, out.stdout
+        st = state(c)
+        assert st["pending_gate"]["phase"] == "planning"
+        run_json = _load_json(c["run_dir"] / "run.json")
+        assert run_json["objective"] == "Deliver #1: Add feature"
+        assert st["phases"]["spec_validation"]["status"] == "COMPLETED"
+        assert st["phases"]["feasibility"]["status"] == "COMPLETED"
+
+        out = resume(c, "--approve")
+        assert "WAITING_FOR_HUMAN (mr_creation / approval)" in out.stdout, out.stdout
+        st = state(c)
+        assert st["phases"]["planning"]["status"] == "APPROVED"
+        assert st["phases"]["implementation"]["status"] == "COMPLETED"
+        assert st["phases"]["testing"]["status"] == "COMPLETED"
+        assert st["phases"]["independent_review"]["status"] == "COMPLETED"
+        assert not c["server"].prs
+
+        out = resume(c, "--approve")
+        assert "Status: COMPLETED" in out.stdout, out.stdout
+        st = state(c)
+        assert st["status"] == "COMPLETED" and st["current_phase"] == "completed"
+        mr = _load_json(c["run_dir"] / "outputs/mr_creation/merge-request.json")
+        assert mr["url"] == "https://github.com/acme/widgets/pull/1"
+        assert mr["provider"] == "github" and mr["existing"] is False
+        desc = (c["run_dir"] / "outputs/mr_creation/merge-request-description.md").read_text()
+        assert "SDD snapshot SHA-256" in desc and "Human review estimate" in desc
+        assert "Test evidence" in desc and "Independent review" in desc
+        receipt = _load_json(c["run_dir"] / "outputs/notification/notification.json")
+        assert receipt["provider"] == "google_chat" and receipt["http_status"] == 200
+        branches = run_cmd(["git", "--git-dir", str(c["bare"]), "branch"],
+                           cwd=c["base"], env=os.environ).stdout
+        assert "factory/1-" in branches
+        # Push used the configured logical origin and Basic auth header, never argv.
+        push_reqs = [r for r in c["server"].requests if r[0] == "POST" and r[1] == "/repos/acme/widgets/pulls"]
+        assert len(push_reqs) == 1
+
+        # Idempotent second resume does not resend notification or create another PR.
+        posts_before = len([r for r in c["server"].requests if r[0] == "POST"])
+        out = resume(c)
+        assert "Status: COMPLETED" in out.stdout
+        assert len([r for r in c["server"].requests if r[0] == "POST"]) == posts_before
+
+
+def test_questions_gate_and_review_cycle():
+    sc = {"questions_phase": "spec_validation", "review_changes_left": 1}
+    with scenario_env("questions-review", scenario=sc) as c:
+        out = start(c)
+        assert "WAITING_FOR_HUMAN (spec_validation / questions)" in out.stdout, out.stdout
+        st = state(c)
+        assert st["pending_gate"]["kind"] == "questions"
+        assert st["pending_gate"]["question"].find("Which behavior?") >= 0
+
+        out = resume(c, "--answer", "Use option A")
+        assert "WAITING_FOR_HUMAN (planning / approval)" in out.stdout, out.stdout
+        st = state(c)
+        assert st["phases"]["spec_validation"]["status"] == "COMPLETED"
+        assert len(st["phases"]["spec_validation"]["human_answers"]) == 1
+        assert len(st["phases"]["spec_validation"]["attempts"]) == 2
+
+        out = resume(c, "--approve")
+        assert "WAITING_FOR_HUMAN (mr_creation / approval)" in out.stdout, out.stdout
+        st = state(c)
+        assert st["review_cycles"] == 1
+        assert st["phases"]["implementation"]["status"] == "COMPLETED"
+        assert len(st["phases"]["implementation"]["attempts"]) == 2
+        assert len(st["phases"]["testing"]["attempts"]) == 2
+        assert len(st["phases"]["independent_review"]["attempts"]) == 2
+        hist_review = _load_json(
+            c["run_dir"] / "outputs/history/independent_review/attempt-1/review.json"
+        )
+        assert hist_review["status"] == "CHANGES_REQUESTED"
+        latest_review = _load_json(c["run_dir"] / "outputs/independent_review/review.json")
+        assert latest_review["status"] == "APPROVED"
+        changed = _load_json(c["run_dir"] / "outputs/implementation/changed-files.json")
+        assert changed["orchestrator_git_capture"]["head_commit"] == st["implementation"]["head_commit"]
+        assert st["implementation"]["head_commit"] != st["implementation"]["base_commit"]
+        assert len(st["implementation"]["commits"]) >= 2
+
+        out = resume(c, "--approve")
+        assert "Status: COMPLETED" in out.stdout, out.stdout
+        st = state(c)
+        assert st["status"] == "COMPLETED"
+        assert len(c["server"].prs) == 1
+        commits = run_cmd(
+            ["git", "--git-dir", str(c["bare"]), "log", "--oneline", "--all"],
+            cwd=c["base"], env=os.environ,
+        ).stdout
+        assert len(commits.strip().splitlines()) >= 2
+
+
+def test_review_exhaustion_blocks():
+    sc = {"review_changes_left": 99}
+    with scenario_env("review-exhausted", scenario=sc) as c:
+        start(c)
+        out = resume(c, "--approve", check=False)
+        assert out.returncode == 1, (out.stdout, out.stderr)
+        st = state(c)
+        assert st["status"] == "BLOCKED"
+        assert st["phases"]["independent_review"]["status"] == "BLOCKED"
+        assert st["review_cycles"] == 2
+        assert "max review cycles" in st["last_error"]["reason"].lower()
+        assert not c["server"].prs
+        branches = run_cmd(["git", "--git-dir", str(c["bare"]), "branch"],
+                           cwd=c["base"], env=os.environ).stdout
+        assert branches.strip() == ""
+
+
+def test_test_failure_loops_to_implementation():
+    sc = {"impl_wrong_times": 1}
+    with scenario_env("test-loop", scenario=sc) as c:
+        start(c)
+        out = resume(c, "--approve")
+        assert "WAITING_FOR_HUMAN (mr_creation / approval)" in out.stdout, out.stdout
+        st = state(c)
+        assert len(st["phases"]["implementation"]["attempts"]) == 2
+        assert len(st["phases"]["testing"]["attempts"]) == 2
+        first_test = _load_json(
+            c["run_dir"] / "outputs/history/testing/attempt-1/test-results.json"
+        )
+        latest_test = _load_json(c["run_dir"] / "outputs/testing/test-results.json")
+        assert first_test["status"] == "FAIL"
+        assert latest_test["status"] == "PASS"
+        app = (st["implementation"]["worktree"])
+        assert Path(app, "app.txt").read_text().strip() == "feature fixed"
+        out = resume(c, "--approve")
+        assert "Status: COMPLETED" in out.stdout, out.stdout
+
+
+def test_planning_rejection_blocks_without_implementation():
+    with scenario_env("plan-reject") as c:
+        start(c)
+        out = resume(c, "--reject", "--answer", "Plan is too risky", check=False)
+        assert out.returncode == 1, (out.stdout, out.stderr)
+        st = state(c)
+        assert st["status"] == "BLOCKED"
+        assert st["phases"]["planning"]["status"] == "BLOCKED"
+        assert st["human_decisions"][-1]["decision"] == "reject"
+        assert not st.get("implementation")
+        assert not c["server"].prs
+
+
+def test_mr_rejection_blocks_publication():
+    with scenario_env("mr-reject") as c:
+        start(c)
+        resume(c, "--approve")
+        out = resume(c, "--reject", "--answer", "Not ready to publish", check=False)
+        assert out.returncode == 1, (out.stdout, out.stderr)
+        st = state(c)
+        assert st["status"] == "BLOCKED"
+        assert st["phases"]["mr_creation"]["status"] == "BLOCKED"
+        assert not c["server"].prs
+        branches = run_cmd(["git", "--git-dir", str(c["bare"]), "branch"],
+                           cwd=c["base"], env=os.environ).stdout
+        assert branches.strip() == ""
+
+
+def test_notification_retry_is_idempotent_for_publication():
+    with scenario_env("notify-retry", fail_notification_times=1) as c:
+        start(c)
+        resume(c, "--approve")
+        out = resume(c, "--approve", check=False)
+        assert out.returncode == 1, (out.stdout, out.stderr)
+        st = state(c)
+        assert st["status"] == "FAILED"
+        assert st["current_phase"] == "notification"
+        assert len(c["server"].prs) == 1
+
+        out = resume(c, "--retry")
+        assert "Status: COMPLETED" in out.stdout, out.stdout
+        st = state(c)
+        assert st["status"] == "COMPLETED"
+        assert len(c["server"].prs) == 1
+        posts = [r for r in c["server"].requests if r[0] == "POST" and r[1] == "/googlechat"]
+        assert len(posts) == 2
+        receipt = _load_json(c["run_dir"] / "outputs/notification/notification.json")
+        assert receipt["http_status"] == 200
+
+
+def test_teams_notification_payload():
+    config_extra = {
+        "NOTIFICATION_PROVIDER": "teams",
+        "TEAMS_WEBHOOK_URL": "http://127.0.0.1:{port}/teams",
+        "GOOGLE_CHAT_WEBHOOK_URL": None,
+    }
+    with scenario_env("teams", config_extra=config_extra) as c:
+        start(c)
+        resume(c, "--approve")
+        out = resume(c, "--approve")
+        assert "Status: COMPLETED" in out.stdout, out.stdout
+        posts = [r for r in c["server"].requests if r[0] == "POST" and r[1] == "/teams"]
+        assert len(posts) == 1
+        payload = posts[0][3]
+        assert payload["@type"] == "MessageCard"
+        assert "pull/1" in payload["text"]
+        receipt = _load_json(c["run_dir"] / "outputs/notification/notification.json")
+        assert receipt["provider"] == "teams" and receipt["http_status"] == 200
+
+
+def test_gitlab_merge_request():
+    # Start the server first so the GitLab origin and API base share its port.
+    server = MockServer()
+    base = Path(tempfile.mkdtemp(prefix="factory-gitlab-", dir="/tmp/opencode"))
+    try:
+        origin_url = f"http://127.0.0.1:{server.port}/acme/widgets.git"
+        factory = base / "factory"
+        factory.mkdir()
+        for item in ["adapters", "scripts", "factory-spec", "config"]:
+            shutil.copytree(FACTORY_REPO / item, factory / item)
+        for rel in ["adapters/orca/bin/factory-start", "adapters/orca/bin/factory-resume",
+                    "adapters/orca/bin/start-spec-validator"]:
+            (factory / rel).chmod(0o755)
+        for rel in ["scripts/factory_coordinator.py", "scripts/publish_scm.py",
+                    "scripts/fetch_issue.py", "scripts/find_sdd.py", "scripts/notify.py"]:
+            (factory / rel).chmod(0o755)
+        bin_dir = base / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "orca-ide"
+        fake.write_text(FAKE_ORCA)
+        fake.chmod(0o755)
+        _save_json(base / "scenario.json", {})
+        config = {
+            "GITHUB_TOKEN": "test-gh-token",
+            "GITHUB_HOST": "github.com",
+            "GITHUB_API_URL": f"http://127.0.0.1:{server.port}",
+            "GITLAB_TOKEN": "test-gl-token",
+            "GITLAB_BASE_URL": f"http://127.0.0.1:{server.port}",
+            "JIRA_BASE_URL": f"http://127.0.0.1:{server.port}",
+            "JIRA_TOKEN": "test-jira-token",
+            "NOTIFICATION_PROVIDER": "google_chat",
+            "GOOGLE_CHAT_WEBHOOK_URL": f"http://127.0.0.1:{server.port}/googlechat",
+            "DEFAULT_BASE_BRANCH": "main",
+            "FACTORY_POLL_INTERVAL_SECONDS": "0.01",
+            "FACTORY_BACKOFF_SECONDS": "0",
+            "FACTORY_PHASE_TIMEOUT_SECONDS": "20",
+        }
+        env_file = factory / "config" / "factory.env"
+        env_file.write_text("\n".join(f"{k}={v}" for k, v in config.items()) + "\n")
+        target = base / "widgets"
+        run_cmd(["git", "init", "-q", "-b", "main", str(target)], cwd=base, env=os.environ)
+        run_cmd(["git", "-C", str(target), "remote", "add", "origin", origin_url],
+                cwd=base, env=os.environ)
+        (target / "docs/specs/PROJ-123").mkdir(parents=True)
+        (target / "docs/specs/PROJ-123/spec.md").write_text("# Spec\n\nFR-1: feature\n")
+        (target / "app.txt").write_text("base\n")
+        (target / "tests").mkdir()
+        (target / "tests/test_app.py").write_text(
+            "import unittest\nfrom pathlib import Path\n\nclass T(unittest.TestCase):\n"
+            "    def test_feature(self):\n"
+            "        self.assertIn('feature', Path('app.txt').read_text())\n"
+        )
+        run_cmd(["git", "-C", str(target), "add", "."], cwd=base, env=os.environ)
+        run_cmd(["git", "-C", str(target), "-c", "user.name=T", "-c", "user.email=t@e",
+                 "commit", "-qm", "init"], cwd=base, env=os.environ)
+        bare = base / "remote.git"
+        run_cmd(["git", "init", "-q", "--bare", str(bare)], cwd=base, env=os.environ)
+        env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith((
+                "GITHUB_", "GITLAB_", "JIRA_", "NOTIFICATION_", "TEAMS_", "GOOGLE_",
+                "FACTORY_", "FAKE_ORCA_", "GIT_CONFIG_",
+            ))
+        }
+        env.update({
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "FACTORY_ENV_FILE": str(env_file),
+            "FAKE_ORCA_STATE": str(base / "orca-state.json"),
+            "FAKE_ORCA_SCENARIO": str(base / "scenario.json"),
+            "FAKE_ORCA_TARGET": str(target),
+            "FAKE_ORCA_WORKTREES": str(base / "worktrees"),
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"url.file://{bare}.insteadOf",
+            "GIT_CONFIG_VALUE_0": origin_url,
+        })
+        # Host matching ignores the port in both factory-common.sh and here.
+        # GitLab has no GitHub Issues; use a Jira issue key with the GitLab origin.
+        run_dir = factory / ".factory/runs/127.0.0.1__acme__widgets/PROJ-123"
+        c = {
+            "base": base, "factory": factory, "target": target, "bare": bare,
+            "env": env, "server": server, "run_dir": run_dir, "issue": "PROJ-123",
+            "orca_state": base / "orca-state.json",
+            "scenario_file": base / "scenario.json",
+        }
+        start(c)
+        resume(c, "--approve")
+        out = resume(c, "--approve")
+        assert "Status: COMPLETED" in out.stdout, out.stdout
+        mr = _load_json(run_dir / "outputs/mr_creation/merge-request.json")
+        assert mr["provider"] == "gitlab" and mr["kind"] == "merge_request"
+        assert mr["url"].endswith("/merge_requests/1")
+        posts = [r for r in server.requests if r[0] == "POST" and "/merge_requests" in r[1]]
+        assert len(posts) == 1
+        headers = {k.lower(): v for k, v in posts[0][2].items()}
+        assert headers.get("private-token") == "test-gl-token"
+        assert "test-gl-token" not in posts[0][1]
+    finally:
+        server.close()
+        if not os.environ.get("FACTORY_TEST_KEEP"):
+            shutil.rmtree(base, ignore_errors=True)
+
+
+def test_jira_issue_to_github_pr():
+    with scenario_env("jira", issue="PROJ-123", sdd_rel="docs/specs/PROJ-123/spec.md") as c:
+        out = start(c)
+        assert "for PROJ-123 (jira)" in out.stdout, out.stdout
+        assert "WAITING_FOR_HUMAN (planning / approval)" in out.stdout, out.stdout
+        issue = _load_json(c["run_dir"] / "inputs/issue.json")
+        assert issue["tracker"] == "jira" and issue["key"] == "PROJ-123"
+        assert "Implement feature in app.txt" in (c["run_dir"] / "inputs/issue.md").read_text()
+        resume(c, "--approve")
+        out = resume(c, "--approve")
+        assert "Status: COMPLETED" in out.stdout, out.stdout
+        assert len(c["server"].prs) == 1
+        auth = [r for r in c["server"].requests if r[0] == "GET" and "/rest/api/2/issue/PROJ-123" in r[1]]
+        assert auth and auth[0][2].get("Authorization") == "Bearer test-jira-token"
+
+
+def test_sdd_change_blocks_implementation():
+    with scenario_env("sdd-change") as c:
+        start(c)
+        c["sdd_path"].write_text("# Spec changed\n\nFR-1: something else.\n")
+        out = resume(c, "--approve", check=False)
+        assert out.returncode == 1, (out.stdout, out.stderr)
+        st = state(c)
+        assert st["status"] == "BLOCKED"
+        assert "SDD" in st["last_error"]["reason"]
+        assert not c["server"].prs
+
+
+def test_empty_diff_is_rejected():
+    with scenario_env("empty-diff") as c:
+        start(c)
+        update_scenario(c, implementation_no_change=True)
+        out = resume(c, "--approve", check=False)
+        assert out.returncode == 1, (out.stdout, out.stderr)
+        st = state(c)
+        assert st["status"] == "FAILED"
+        assert st["phases"]["implementation"]["status"] == "FAILED"
+        assert len(st["phases"]["implementation"]["attempts"]) == 3
+        assert "no git changes" in st["last_error"]["reason"]
+        assert not c["server"].prs
+
+
+def test_prepare_only_then_resume():
+    with scenario_env("no-worker") as c:
+        out = start(c, "--no-worker")
+        assert "Coordinator not started" in out.stdout, out.stdout
+        assert orca_state(c)["tasks"] == {}
+        st = state(c)
+        assert st["status"] == "IN_PROGRESS"
+        assert st["current_phase"] == "spec_validation"
+        out = resume(c)
+        assert "WAITING_FOR_HUMAN (planning / approval)" in out.stdout, out.stdout
+        assert state(c)["phases"]["spec_validation"]["status"] == "COMPLETED"
+
+
+def test_interrupted_worker_resumes_without_duplicates():
+    sc = {"hold_phase": "spec_validation"}
+    with scenario_env("interrupt", scenario=sc) as c:
+        cmd = [
+            "adapters/orca/bin/factory-start",
+            "--workdir", str(c["target"]), "--issue", c["issue"],
+        ]
+        proc = subprocess.Popen(cmd, cwd=c["factory"], env=c["env"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        def dispatched_saved():
+            p = c["run_dir"] / "state.json"
+            if not p.is_file():
+                return False
+            st = _load_json(p)
+            attempts = st.get("phases", {}).get("spec_validation", {}).get("attempts") or []
+            return bool(attempts and attempts[0].get("dispatch_id"))
+
+        wait_for(dispatched_saved, timeout=10, description="dispatch to be persisted")
+        assert proc.poll() is None
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        before = orca_state(c)
+        assert len(before["tasks"]) == 1
+        assert len(before["dispatches"]) == 1
+        update_scenario(c, hold_phase=None)
+        out = resume(c)
+        assert "WAITING_FOR_HUMAN (planning / approval)" in out.stdout, out.stdout
+        after = orca_state(c)
+        spec_tasks = [t for t in after["tasks"].values()
+                      if "spec_validation" in t.get("task_title", "")]
+        assert len(spec_tasks) == 1
+        spec_dispatches = [d for d in after["dispatches"].values()
+                           if d["taskId"] == spec_tasks[0]["id"]]
+        assert len(spec_dispatches) == 1
+        # Later phases create their own tasks; spec_validation was adopted, not duplicated.
+        assert len(after["tasks"]) == 3
+        st = state(c)
+        attempt = st["phases"]["spec_validation"]["attempts"][0]
+        assert attempt["attempt"] == 1 and attempt["status"] == "succeeded"
+
+
+def test_worker_failure_retries_and_blocks():
+    with scenario_env("worker-fail") as c:
+        start(c)
+        update_scenario(c, fail_worker_phase="implementation")
+        out = resume(c, "--approve", check=False)
+        assert out.returncode == 1, (out.stdout, out.stderr)
+        st = state(c)
+        assert st["status"] == "FAILED"
+        assert st["phases"]["implementation"]["failures"] == 3
+        assert len(st["phases"]["implementation"]["attempts"]) == 3
+        assert not c["server"].prs
+
+
+def test_test_command_validation():
+    sys.path.insert(0, str(FACTORY_REPO / "scripts"))
+    import factory_coordinator as fc
+
+    assert fc.validate_test_command("python3 -m unittest discover -s tests")
+    assert fc.validate_test_command("npm test -- --watch=false")
+    bad_commands = [
+        "pytest; rm -rf /",
+        "python3 -c 'print(1)' && echo hi",
+        "python3 $(whoami)",
+        "/bin/bash run.sh",
+        "rm -rf /",
+        "python3 -m pytest > out.txt",
+        "bash -c 'echo hi | cat'",
+        "",
+    ]
+    for bad in bad_commands:
+        try:
+            fc.validate_test_command(bad)
+        except fc.AttemptValidationError:
+            continue
+        raise AssertionError(f"expected command rejection: {bad!r}")
+
+
+def main():
+    tests = [
+        test_happy_path,
+        test_questions_gate_and_review_cycle,
+        test_review_exhaustion_blocks,
+        test_test_failure_loops_to_implementation,
+        test_planning_rejection_blocks_without_implementation,
+        test_mr_rejection_blocks_publication,
+        test_notification_retry_is_idempotent_for_publication,
+        test_teams_notification_payload,
+        test_gitlab_merge_request,
+        test_jira_issue_to_github_pr,
+        test_sdd_change_blocks_implementation,
+        test_empty_diff_is_rejected,
+        test_prepare_only_then_resume,
+        test_interrupted_worker_resumes_without_duplicates,
+        test_worker_failure_retries_and_blocks,
+        test_test_command_validation,
+    ]
+    only = os.environ.get("FACTORY_TEST_ONLY", "").strip()
+    for test in tests:
+        if only and test.__name__ != only and only not in test.__name__:
+            continue
+        print(f"RUN {test.__name__}", flush=True)
+        test()
+        print(f"PASS {test.__name__}", flush=True)
+    print("ALL E2E TESTS PASSED")
+
+
+if __name__ == "__main__":
+    main()

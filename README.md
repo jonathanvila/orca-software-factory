@@ -16,7 +16,7 @@ La solución se construye inicialmente sobre **Orca IDE como motor de orquestaci
 
 **Orca no debe convertirse en una dependencia del núcleo funcional.** La definición del proceso, las instrucciones de los agentes, los contratos, el SDD, las políticas y los criterios de calidad se mantienen independientes del runtime. La integración específica de Orca vive en `adapters/orca/`. En el futuro se podrá sustituir Orca por otro motor sin tener que rediseñar la fábrica completa.
 
-Este repositorio es un **starter POC**: contiene la estructura, los contratos iniciales, instrucciones, políticas y scripts de arranque. No debe confundirse con una integración de producción ya terminada. La carga de la issue desde Jira o GitHub Issues y la detección del repositorio a partir del `origin` ya están implementadas para la fase de validación; el publisher (GitLab/GitHub), el notifier (Teams/Google Chat) y el coordinador que ejecuta y reanuda todas las fases deben completarse y probarse en el entorno objetivo.
+La fábrica está implementada de extremo a extremo: `factory-start` crea el Run, congela los snapshots de issue y SDD y lanza el coordinador, que ejecuta y reanuda todas las fases (validación, viabilidad, planificación con aprobación humana, implementación en worktree dedicado, testing determinista, revisión independiente, publicación de MR/PR con aprobación humana y notificación). El flujo completo está cubierto por pruebas de integración con Orca simulado, git real y endpoints HTTP simulados; antes de usarla contra servicios reales hay que validar credenciales, permisos y comportamiento de los proveedores en el entorno objetivo (ver limitaciones actuales).
 
 La configuración es **global para toda la fábrica**: la fábrica tiene sus propias credenciales para todos los recursos y no existe configuración por proyecto. Al ejecutar se pasa la carpeta de trabajo del repositorio objetivo y el ID de la issue; el `origin` del repositorio determina el SCM y el ID de la issue determina el tracker global que se usa.
 
@@ -270,7 +270,7 @@ Issue (Jira / GitHub Issues) ──┐
 - lectura e inspección de resultados;
 - recuperación de operaciones.
 
-El YAML `factory-spec/workflows/issue-to-mr.yaml` es un contrato declarativo propio de este proyecto. **No es un fichero de workflow nativo que Orca importe o ejecute automáticamente.** El coordinador/adaptador debe interpretarlo y ejecutar las operaciones correspondientes.
+El YAML `factory-spec/workflows/issue-to-mr.yaml` es un contrato declarativo propio de este proyecto. **No es un fichero de workflow nativo que Orca importe o ejecute automáticamente.** El coordinador determinista `scripts/factory_coordinator.py` implementa ese contrato: crea Tasks/workers en Orca, valida artefactos y evidencias, ejecuta tests y publisher/notifier, persiste estado y reanuda el flujo.
 
 ### 5.2 Por qué Orca para el POC
 
@@ -317,7 +317,7 @@ La separación inicial de responsabilidades es:
 | `developer` | Implementar y corregir findings |
 | `independent-reviewer` | Revisar diff y cumplimiento sin implementar |
 
-Se han añadido instrucciones separadas para publisher y notifier como base para las integraciones posteriores. No es necesario mantener un bot permanente por cada operación: algunos roles pueden ejecutarse como workers efímeros o ser asumidos por un agente según el diseño final.
+Publisher y notifier están implementados como adaptadores deterministas del coordinador (`scripts/publish_scm.py` y `scripts/notify.py`), no como workers LLM; igualmente, la fase de testing es un runner determinista que ejecuta los comandos aprobados del plan. Los roles de validación, viabilidad, planificación, implementación y revisión sí se ejecutan como workers supervisados de Orca.
 
 La separación de responsabilidades es más importante que el número de bots. El agente que implementa no debe ser quien certifique la calidad de su propio trabajo.
 
@@ -499,15 +499,20 @@ orca-software-factory/
 │       ├── README.md
 │       └── bin/
 │           ├── factory-start
+│           ├── factory-resume
 │           └── start-spec-validator
 ├── config/
 │   └── factory.env.example
 ├── scripts/
 │   ├── preflight.sh
 │   ├── factory-common.sh
+│   ├── factory_coordinator.py
+│   ├── publish_scm.py
 │   ├── fetch_issue.py
 │   ├── find_sdd.py
 │   └── notify.py
+├── tests/
+│   └── test_factory_e2e.py
 ├── examples/
 │   └── sample-jira-123/
 │       └── spec.md
@@ -519,38 +524,30 @@ orca-software-factory/
 
 ## 13. Estado actual del POC
 
-### Incluido en este repositorio
+### Implementado y cubierto por pruebas
 
-- definición inicial del flujo issue (Jira/GitHub) → MR/PR;
-- plantilla y reglas SDD;
-- instrucciones iniciales de agentes;
-- contratos JSON Schema;
-- políticas iniciales de retries, timeouts y quality gates;
-- configuración provisional de modelos gratuitos OpenCode;
-- configuración global única (`config/factory.env`) con credenciales propias de la fábrica, sin configuración por proyecto;
-- documentación del adaptador Orca;
-- script de preflight;
-- `factory-start`: carga `factory.env`, deriva el repositorio SCM del `origin` del working folder, infiere el tracker a partir del ID de issue, obtiene el snapshot de la issue (Jira REST API v2 o GitHub Issues API), localiza el SDD, congela los snapshots en `.factory/runs/<repo-id>/<issue>/inputs/`, crea el Run/Task y **lanza automáticamente el worker de validación** (con `--no-worker` se puede omitir el lanzamiento);
-- `start-spec-validator`: reintenta o relanza el worker de validación sobre el worktree del repositorio objetivo localizando el Run por working folder + issue;
-- `scripts/notify.py`: envío de notificaciones al proveedor global configurado (`teams` o `google_chat`) con recibo JSON;
-- ejemplo de SDD.
+- Definición del flujo issue (Jira/GitHub) → SDD → plan → implementación → tests → revisión → MR/PR → notificación.
+- Plantilla y reglas SDD, instrucciones de agentes, contratos JSON Schema, políticas de retries/timeouts/quality gates y modelos configurables.
+- Configuración global única (`config/factory.env`) con credenciales propias de la fábrica, sin configuración por proyecto.
+- `factory-start`: **único comando necesario para arrancar** con `--workdir` + `--issue` (`--objective`, `--tracker` y `--sdd` son opcionales). Carga la configuración global, deriva el SCM del `origin`, obtiene el snapshot de la issue (Jira REST API v2 o GitHub Issues API), localiza y congela el SDD, crea el Run de Orca, inicializa el estado y lanza el coordinador. Con `--no-worker` solo prepara snapshots, Run y estado.
+- `factory-resume`: reanuda un Run existente tras una puerta humana, una interrupción/reinicio o un fallo reintentable. Acepta `--approve`, `--reject`, `--answer`, `--answer-file` y `--retry`; también recoge una decision gate resuelta directamente en Orca.
+- `start-spec-validator`: alias de compatibilidad que delega en `factory-resume` (ya no crea Tasks ni workers por su cuenta).
+- `scripts/factory_coordinator.py`: motor determinista del workflow. Gestiona estado atómico (`state.json`, `events.jsonl`), descubre y reutiliza Tasks/dispatches tras reinicios, valida contratos y evidencias de cada fase, aplica reintentos/backoff/timeouts, crea worktrees de implementación mediante Orca, captura commits/diff, ejecuta tests con allowlist, aplica ciclos de revisión acotados, detecta cambios del SDD durante la ejecución, publica con aprobación humana y notifica con recibo idempotente.
+- `scripts/publish_scm.py`: push autenticado sin exponer tokens en argumentos/logs y creación idempotente de PR en GitHub o MR en GitLab (reutiliza uno existente para la misma rama).
+- `scripts/notify.py`: envío a Microsoft Teams o Google Chat con recibo JSON (`notification.json`).
+- `scripts/fetch_issue.py`, `scripts/find_sdd.py` y `scripts/factory-common.sh`: carga de issue/SDD y resolución global de origen/tracker/notificación.
+- `tests/test_factory_e2e.py`: pruebas de extremo a extremo con `orca-ide` simulado, git real (repo + remoto bare) y servidor HTTP simulado. Cubren: happy path GitHub/Google Chat, preguntas + ciclo de revisión, agotamiento de ciclos de revisión, fallo de tests que vuelve a implementación, rechazo de plan, rechazo de publicación, reintento de notificación sin duplicar PR, payload Teams, MR GitLab, issue Jira, detección de cambio de SDD, `--no-worker` + resume, interrupción del coordinador sin duplicar Tasks/dispatches, fallo de worker con reintentos y validación de allowlist de comandos.
 
-### Pendiente de implementar o validar
+### Pendiente de validar en el entorno real / mejoras
 
-1. **Coordinador real:** interpretar el workflow, gestionar estados, crear Tasks y dependencias, iniciar workers, validar artefactos y avanzar fases.
-2. **Reanudación completa:** recuperar Runs, gates, preguntas y workers después de reinicios.
-3. **Issue tracker connectors:** validar en entornos reales los clientes básicos de Jira (Cloud/Server: autenticación, ADF, paginación, adjuntos) y GitHub Issues (paginación, rate limits, enlaces a SDD); manejar issue tracker seleccionado globalmente.
-4. **Gestión de SDD:** validar la revisión del SDD y detectar cambios durante la ejecución (la localización inicial por convención/`--sdd` ya está implementada).
-5. **Git integration:** crear worktrees/ramas, recoger diff, commits y estado del repositorio.
-6. **Testing runner:** ejecutar comandos del proyecto con allowlist y conservar resultados.
-7. **Reviewer loop:** devolver findings a implementación con un límite de ciclos.
-8. **Publisher SCM:** crear MR (GitLab) o PR (GitHub) idempotente y generar la descripción completa.
-9. **Notifier integration:** integrar `scripts/notify.py` en la fase de notificación y registrar `notification.json` como recibo.
-10. **Observabilidad:** logs estructurados, tiempos por fase, costes/cuotas cuando estén disponibles y métricas de calidad.
-11. **Pruebas de integración:** verificar los comandos y respuestas reales de Orca 1.4.319 en el entorno del operador.
-12. **Seguridad:** validar permisos, secretos, setup hooks, ejecución de scripts y aislamiento.
-
-No se debe interpretar la presencia de un script inicial como prueba de que todo el flujo está implementado. El POC debe avanzar por hitos verificables.
+1. **Proveedores reales:** validar credenciales y permisos contra GitHub, GitLab, Jira, Teams y Google Chat reales; rate limits, paginación, SSO/2FA, proxies corporativos y límites de API.
+2. **Orca/OpenCode reales:** ejecutar tareas representativas con los modelos gratuitos configurados y comprobar cuotas, disponibilidad y posibles cambios de formato de la CLI de Orca.
+3. **Jira/GitHub Issues:** los clientes cubren descripción, comentarios, etiquetas y enlaces básicos; los adjuntos de Jira no se descargan y pueden requerir validación adicional. Un `origin` GitLab no soporta GitHub Issues: debe usarse una issue Jira.
+4. **Espera humana:** el estado `WAITING_FOR_HUMAN` no caduca ni escala automáticamente; la política de 72 h es orientativa y requiere un mecanismo externo de aviso/cierre si se desea.
+5. **Observabilidad:** `events.jsonl` y los recibos permiten auditar la ejecución, pero no hay todavía métricas agregadas, costes ni panel de seguimiento.
+6. **Seguridad:** el aislamiento de worktree no es un sandbox completo; hay que restringir permisos de los workers, revisar hooks de setup y ejecutar los tests aprobados en un entorno controlado. La allowlist de comandos y el rechazo de metacaracteres de shell reducen riesgos, pero el código del repositorio se ejecuta con los permisos del host.
+7. **Retención y limpieza:** `.factory/runs/` y los worktrees/ramas de implementación no se limpian automáticamente; hay que definir retención, backup y control de acceso antes de producción.
+8. **Adaptadores alternativos:** el núcleo está separado de Orca, pero solo existe adaptador Orca.
 
 ## 14. Cómo empezar en el entorno local
 
@@ -589,7 +586,7 @@ Todos los proyectos viven en los mismos recursos y la fábrica usa sus propias c
 - **Repositorio SCM:** se deriva del `origin` del working folder (se admiten URLs HTTPS, SSH y scp-like). El host debe coincidir con `GITHUB_HOST` (por defecto `github.com`) o con el host de `GITLAB_BASE_URL`; la ruta del proyecto se obtiene del remoto y se usa el token global del proveedor (`GITHUB_TOKEN` o `GITLAB_TOKEN`). De ahí sale también el `<repo-id>` del directorio de ejecución (`<host>__<ruta-con-__>`), que evita colisiones entre repos con el mismo número de issue.
 - **Issue tracker:** se infiere del ID de issue. Una clave Jira (`PROJ-123`) usa la configuración global de Jira (`JIRA_BASE_URL`, `JIRA_TOKEN`, `JIRA_EMAIL` opcional); no hace falta project key. Un número (`42` o `#42`) usa GitHub Issues en el repositorio GitHub del `origin` con `GITHUB_TOKEN`. Se puede forzar con `--tracker jira|github`.
 - **Notificación:** proveedor global `NOTIFICATION_PROVIDER=teams|google_chat`; si se omite, se infiere cuando solo hay un webhook configurado.
-- **Alcance de la ejecución:** el worker se lanza con el worktree del working folder objetivo (`--worktree path:<working-folder>`); las instrucciones de rol, snapshots y directorio de salida se pasan por ruta absoluta, porque el worktree no contiene `factory-spec/`.
+- **Alcance de la ejecución:** validación, viabilidad, planificación y revisión usan el working folder objetivo; la implementación se ejecuta en un worktree dedicado creado por Orca (`factory/<issue>-<run>`), donde el coordinador captura commits/diff y ejecuta los tests aprobados. Las instrucciones de rol, snapshots y directorio de salida se pasan por ruta absoluta, porque el worktree no contiene `factory-spec/`.
 
 No copies `factory-spec/` ni `adapters/` en el repositorio objetivo.
 
@@ -599,7 +596,7 @@ No copies `factory-spec/` ni `adapters/` en el repositorio objetivo.
 cp config/factory.env.example config/factory.env
 ```
 
-Editar los valores necesarios. El fichero real `config/factory.env` está en `.gitignore` y no debe commitearse. Los scripts `factory-start` y `start-spec-validator` lo cargan (se puede cambiar la ruta con `FACTORY_ENV_FILE`); las variables ya presentes en el entorno tienen prioridad sobre el fichero. El cargador no ejecuta el fichero, solo lee pares `KEY=VALUE`.
+Editar los valores necesarios. El fichero real `config/factory.env` está en `.gitignore` y no debe commitearse. Los scripts `factory-start`, `factory-resume` y el coordinador lo cargan (se puede cambiar la ruta con `FACTORY_ENV_FILE`); las variables ya presentes en el entorno tienen prioridad sobre el fichero. El cargador no ejecuta el fichero, solo lee pares `KEY=VALUE`.
 
 Variables globales principales:
 
@@ -612,10 +609,16 @@ Variables globales principales:
 | `JIRA_EMAIL` | Opcional: si está definido se usa Basic auth (`email:token`, típico de Jira Cloud); si no, Bearer (PAT en Jira Server/Data Center) |
 | `NOTIFICATION_PROVIDER` | `teams` o `google_chat` |
 | `TEAMS_WEBHOOK_URL`, `GOOGLE_CHAT_WEBHOOK_URL` | Webhooks de notificación (el del proveedor seleccionado) |
-| `DEFAULT_BASE_BRANCH` | Rama base por defecto |
-| `FACTORY_MAX_PHASE_ATTEMPTS`, `FACTORY_MAX_REVIEW_CYCLES` | Límites operativos |
+| `DEFAULT_BASE_BRANCH` | Rama base por defecto (`main`) |
+| `FACTORY_MAX_PHASE_ATTEMPTS`, `FACTORY_MAX_REVIEW_CYCLES` | Límites de reintentos y ciclos de revisión |
+| `FACTORY_BACKOFF_SECONDS` | Backoff entre reintentos, p. ej. `10,30,90` |
+| `FACTORY_POLL_INTERVAL_SECONDS`, `FACTORY_PHASE_TIMEOUT_SECONDS`, `FACTORY_WORKER_START_TIMEOUT_SECONDS` | Polling y timeouts de workers |
+| `FACTORY_TEST_ALLOWLIST`, `FACTORY_TEST_COMMAND_TIMEOUT_SECONDS` | Allowlist de ejecutables para `test_commands` del plan y timeout por comando |
+| `FACTORY_NOTIFY_TIMEOUT_SECONDS` | Timeout del webhook de notificación |
+| `FACTORY_GIT_AUTHOR_NAME`, `FACTORY_GIT_AUTHOR_EMAIL` | Identidad de los commits creados por el coordinador |
+| `FACTORY_AGENT_CLI` | Override opcional del agente Orca (por defecto `opencode2`) |
 
-El modelo del worker de validación se elige con la variable de entorno `FACTORY_SPEC_VALIDATOR_MODEL`. Revisar `factory-spec/models.yaml` y comprobar que los IDs gratuitos siguen apareciendo en `opencode models` en el host donde se lanzarán los workers.
+Los modelos por rol se pueden sobrescribir con `FACTORY_SPEC_VALIDATOR_MODEL`, `FACTORY_ARCHITECT_MODEL`, `FACTORY_DEVELOPER_MODEL` e `FACTORY_INDEPENDENT_REVIEWER_MODEL`; si no, se usan los de `factory-spec/models.yaml`. Comprobar que los IDs gratuitos siguen apareciendo en `opencode models` en el host donde se lanzarán los workers.
 
 ### 14.4 Ejecutar comprobaciones
 
@@ -623,68 +626,111 @@ El modelo del worker de validación se elige con la variable de entorno `FACTORY
 ./scripts/preflight.sh
 ```
 
-### 14.5 Crear el Run inicial
+### 14.5 Arrancar el flujo completo con un solo comando
 
 Desde el directorio del repositorio de la fábrica, por ejemplo para `simple-pos`:
 
 ```bash
 ./adapters/orca/bin/factory-start \
   --workdir ~/workspace/simple-pos \
-  --issue 1 \
-  --objective "Implementar la issue 1 y preparar un Merge Request"
-```
-
-- `--workdir` (alias `--repo`) es la carpeta de trabajo del repositorio objetivo; su `origin` determina GitHub/GitLab y el repositorio.
-- `--issue 1` (o `#1`) busca la issue 1 en GitHub Issues del repositorio del `origin`. Para Jira usar `--issue PROJ-123`. `--tracker jira|github` fuerza el tracker.
-- El SDD se busca por convención en el working folder; para `simple-pos` la issue 1 encontraría `docs/specs/001-promo-codes.md`. Si está en otra ruta, pasar `--sdd /ruta/al/spec.md`.
-
-El script valida la configuración global y el repositorio, resuelve el `origin`, descarga la issue con `scripts/fetch_issue.py`, localiza y copia el SDD, y guarda snapshots normalizados y hashes en `.factory/runs/<repo-id>/<issue>/inputs/` (`issue.json`, `issue.md`, `sdd.md`). Después crea el Run y la Task de validación con rutas absolutas a instrucciones, snapshots y directorio de salida y **lanza el worker de validación** con `opencode2` sobre el worktree del working folder. Guarda recibos y `run.json` en la fábrica y se niega a crear un Run duplicado si ya existe `run.json` para ese repositorio e issue. Es, por tanto, el único comando necesario para arrancar la fase de validación.
-
-Con `--no-worker` se preparan solo snapshots, Run y Task sin lanzar el worker; el lanzamiento se puede hacer después con `start-spec-validator`.
-
-### 14.6 Reintentar el worker de validación
-
-Normalmente no hace falta ejecutar este paso: `factory-start` ya lanza el worker. `start-spec-validator` sirve para reintentar el lanzamiento si falló (por ejemplo, porque Orca no estaba disponible) o si se usó `--no-worker`; localiza el mismo Run por working folder + issue y no duplica nada:
-
-```bash
-./adapters/orca/bin/start-spec-validator \
-  --workdir ~/workspace/simple-pos \
   --issue 1
 ```
 
-El worker usa `opencode2`, el worktree del working folder objetivo y el modelo gratuito configurado por defecto en el script. Se puede cambiar mediante:
+- `--workdir` (alias `--repo`) es la carpeta de trabajo del repositorio objetivo; su `origin` determina GitHub/GitLab y el repositorio.
+- `--issue 1` (o `#1`) busca la issue 1 en GitHub Issues del repositorio del `origin`. Para Jira usar `--issue PROJ-123`. `--tracker jira|github` fuerza el tracker; para un `origin` GitLab debe usarse una issue Jira.
+- El SDD se busca por convención en el working folder (`specs/PROJ-123/spec.md`, `docs/specs/001-*.md`, etc.); si está en otra ruta, pasar `--sdd /ruta/al/spec.md`.
+- `--objective` es opcional; por defecto se usa la referencia y el título de la issue.
+- `--no-worker` solo congela snapshots, crea el Run e inicializa el estado sin lanzar el coordinador.
 
-```bash
-FACTORY_SPEC_VALIDATOR_MODEL=opencode/deepseek-v4.1-flash-free \
-  ./adapters/orca/bin/start-spec-validator \
-    --workdir ~/workspace/simple-pos --issue 1
+El comando valida la configuración global y el repositorio, resuelve el `origin`, descarga la issue con `scripts/fetch_issue.py`, localiza y copia el SDD y guarda snapshots y hashes en `.factory/runs/<repo-id>/<issue>/inputs/` (`issue.json`, `issue.md`, `sdd.md`). Después crea el Run de Orca, inicializa `state.json` y ejecuta el coordinador hasta que necesita intervención humana o termina. El coordinador:
+
+1. valida la especificación (`spec_validation`);
+2. analiza viabilidad (`feasibility`);
+3. prepara el plan (`planning`) y **se detiene para aprobación humana**;
+4. tras aprobar, crea un worktree Orca dedicado, implementa y captura commits/diff (`implementation`);
+5. ejecuta los `test_commands` aprobados del plan (`testing`); si fallan, vuelve a implementación;
+6. ejecuta revisión independiente (`independent_review`); si hay `CHANGES_REQUESTED`, vuelve a implementación dentro del límite de ciclos;
+7. pide **aprobación humana antes de publicar** y crea/actualiza la rama remota + PR (GitHub) o MR (GitLab) (`mr_creation`);
+8. envía la notificación global (`notification`) y marca `COMPLETED`.
+
+Artefactos por ejecución:
+
+```text
+.factory/runs/<repo-id>/<issue>/
+  run.json            # metadatos de la ejecución y SCM/tracker
+  state.json          # estado reanudable, intentos, gates, decisiones
+  events.jsonl        # registro de eventos
+  inputs/             # snapshots congelados: issue.json/md, sdd.md
+  outputs/<phase>/    # artefactos vigentes y logs de tests
+  outputs/history/    # artefactos archivados por intento
+  tasks/              # especificaciones enviadas a cada Task/worker
+  receipts/           # recibos de Orca, gate y operaciones
+  approved/           # plan aprobado y approval.json con hash
 ```
 
-El worker recibe la ruta absoluta de `factory-spec/agents/spec-validator.md`, de los snapshots y del directorio de salida; debe escribir `validation_report.json` y `questions.md` en `.factory/runs/<repo-id>/<issue>/outputs/` y no en el repositorio objetivo.
+Si la ejecución se interrumpe o se reinicia el proceso, volver a ejecutar `factory-resume` reutiliza el estado, los Tasks/dispatches existentes y los recibos, sin duplicar workers ni publicaciones.
 
-Inspecciona el resultado con los comandos de orchestration de Orca (`worker-list`, `worker-show`, `worker-read`, `task-list`, `inbox`), siguiendo la ayuda de tu versión.
+### 14.6 Puertas humanas, respuestas y reintentos
 
-### 14.7 Enviar una notificación (adaptador de canal)
+Cuando el coordinador se detiene mostrará el estado y los comandos exactos. En general:
 
-El adaptador `scripts/notify.py` usa el proveedor global configurado (`teams` o `google_chat`):
+```bash
+# Aprobar el plan o la publicación del MR/PR
+./adapters/orca/bin/factory-resume --workdir ~/workspace/simple-pos --issue 1 --approve
+
+# Rechazar una aprobación con motivo
+./adapters/orca/bin/factory-resume --workdir ~/workspace/simple-pos --issue 1 \
+  --reject --answer "Falta cubrir el caso X"
+
+# Responder preguntas de validación/viabilidad/planificación/implementación
+./adapters/orca/bin/factory-resume --workdir ~/workspace/simple-pos --issue 1 \
+  --answer "El comportamiento esperado es ..."
+# o desde fichero:
+./adapters/orca/bin/factory-resume --workdir ~/workspace/simple-pos --issue 1 \
+  --answer-file /ruta/respuesta.md
+
+# Reintentar la fase actual después de corregir configuración/credenciales
+./adapters/orca/bin/factory-resume --workdir ~/workspace/simple-pos --issue 1 --retry
+```
+
+- Si la decision gate ya se resolvió directamente en Orca, `factory-resume` sin flags recoge la resolución y continúa.
+- `factory-resume` sin flags también sirve para reanudar una ejecución interrumpida.
+- `start-spec-validator` se mantiene como alias de compatibilidad y delega en `factory-resume`; ya no crea Tasks/workers duplicados.
+- Para consultar el estado sin modificarlo: `python3 scripts/factory_coordinator.py status --run-dir .factory/runs/<repo-id>/<issue>`.
+- Inspeccionar el detalle en Orca con `worker-list`, `worker-show --dispatch <id>`, `task-list --run <id> --full`, etc.
+
+### 14.7 Notificaciones
+
+La fase de notificación es automática tras publicar el MR/PR. El adaptador `scripts/notify.py` usa el proveedor global configurado (`teams` o `google_chat`), escribe el recibo en `outputs/notification/notification.json` y evita reenvíos si ya existe un recibo 2xx. También se puede invocar manualmente:
 
 ```bash
 python3 scripts/notify.py \
   --env-file config/factory.env \
   --title "Issue lista para revisión" \
   --text "El MR está preparado: https://..." \
-  --output .factory/runs/<repo-id>/<issue>/outputs/notification.json
+  --output .factory/runs/<repo-id>/<issue>/outputs/notification/notification.json
 ```
 
 El recibo JSON incluye proveedor, estado HTTP, timestamp y hash del payload, sin exponer el webhook ni tokens.
 
-### 14.8 Limitaciones actuales del starter
+### 14.8 Pruebas y limitaciones actuales
 
-- Solo está automatizada la primera fase (validación de especificación): un solo comando (`factory-start`) prepara snapshots, Run, Task y lanza el worker de validación. El coordinador que encadena y reanuda el resto de fases (viabilidad, planificación, implementación, tests, revisión, MR/PR y notificación) sigue pendiente (ver sección 13); `start-spec-validator` existe solo como reintento del lanzamiento de esa primera fase.
-- La descarga de issue y SDD funciona para Jira REST API v2 y GitHub Issues API con un caso básico (descripción, comentarios, etiquetas, enlaces); faltan validaciones en entornos reales (rate limits, paginación completa de Jira, adjuntos, autenticación corporativa).
-- El worker se lanza sobre el checkout del repositorio objetivo; los worktrees dedicados para implementación y el publisher (MR GitLab / PR GitHub) aún no están implementados.
-- La integración del notifier en el flujo orquestado está pendiente; el adaptador `scripts/notify.py` ya está disponible.
-- La configuración es global por diseño (no por proyecto); cambiar `factory.env` afecta a todos los repositorios.
+Ejecutar la suite de integración simulada:
+
+```bash
+python3 -m py_compile scripts/factory_coordinator.py scripts/publish_scm.py scripts/fetch_issue.py scripts/find_sdd.py scripts/notify.py
+bash -n adapters/orca/bin/factory-start adapters/orca/bin/factory-resume adapters/orca/bin/start-spec-validator scripts/factory-common.sh
+python3 tests/test_factory_e2e.py
+```
+
+Limitaciones y advertencias antes de producción:
+
+- La suite usa Orca simulado, git real local y servidores HTTP simulados para GitHub/GitLab/Jira/Teams/Google Chat. Hay que validar credenciales, permisos, rate limits, proxies y respuestas reales de cada proveedor.
+- Un `origin` GitLab no soporta GitHub Issues; usar una issue Jira.
+- La espera humana no caduca ni escala automáticamente (la política de 72 h es orientativa); requiere un mecanismo externo si se desea.
+- Los workers ejecutan código y tests en el host con los permisos de la fábrica; la allowlist y el rechazo de metacaracteres reducen riesgo, pero no sustituyen un sandbox real.
+- `.factory/runs/` y los worktrees/ramas no se limpian automáticamente; definir retención y backups.
+- La configuración es global por diseño: cambiar `config/factory.env` afecta a todos los repositorios.
 
 ## 15. Decisiones de diseño tomadas
 
@@ -707,26 +753,28 @@ El recibo JSON incluye proveedor, estado HTTP, timestamp y hash del payload, sin
 
 ## 16. Evolución prevista
 
+Los hitos 1–6 están implementados en el POC y cubiertos por la suite de integración simulada; el trabajo pendiente es su validación y endurecimiento contra servicios reales:
+
 ### Hito 1 — POC de orquestación local
-Demostrar Run, Tasks, worker OpenCode, validación SDD y lectura de resultados en Orca.
+Run, Tasks, worker OpenCode, validación SDD y lectura de resultados en Orca. **Implementado.**
 
 ### Hito 2 — Human-in-the-loop
-Demostrar preguntas, decision gates, respuestas y reanudación sin perder contexto.
+Preguntas, decision gates, respuestas y reanudación sin perder contexto. **Implementado.**
 
 ### Hito 3 — Flujo de ingeniería
-Añadir viabilidad, planificación, aprobación, worktrees, implementación y tests.
+Viabilidad, planificación, aprobación, worktrees, implementación y tests. **Implementado.**
 
 ### Hito 4 — Revisión de calidad
-Añadir reviewer separado, trazabilidad de requisitos, findings y ciclos de corrección limitados.
+Reviewer separado, trazabilidad de requisitos, findings y ciclos de corrección limitados. **Implementado.**
 
 ### Hito 5 — Integraciones
-Conectar Jira/GitHub Issues, GitLab/GitHub y Teams/Google Chat con credenciales de mínimo privilegio e idempotencia.
+Jira/GitHub Issues, GitLab/GitHub y Teams/Google Chat con credenciales de mínimo privilegio e idempotencia. **Implementado con pruebas simuladas; pendiente validación real.**
 
 ### Hito 6 — Endurecimiento
-Añadir recuperación tras reinicios, observabilidad, métricas, controles de seguridad y pruebas de fallos.
+Recuperación tras reinicios, logs de eventos, controles de seguridad y pruebas de fallos. **Implementado en lo funcional; pendiente observabilidad agregada, sandbox y retención.**
 
 ### Hito 7 — Portabilidad
-Implementar un segundo runtime adapter para demostrar que el Factory Core puede reutilizarse sin cambiar SDD, agentes, contratos ni workflow lógico.
+Implementar un segundo runtime adapter para demostrar que el Factory Core puede reutilizarse sin cambiar SDD, agentes, contratos ni workflow lógico. **Pendiente.**
 
 ---
 

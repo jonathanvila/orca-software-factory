@@ -38,7 +38,9 @@ factory_resolve_origin() {
   [[ -d "$repo/.git" || -f "$repo/.git" ]] || { echo "Not a git repository: $repo" >&2; return 1; }
 
   local origin
-  origin="$(git -C "$repo" remote get-url origin 2>/dev/null)" || {
+  # Read the configured URL rather than `remote get-url`: URL rewriting such as
+  # url.<mirror>.insteadOf would otherwise hide the logical provider host/repo.
+  origin="$(git -C "$repo" config --get remote.origin.url 2>/dev/null)" || {
     echo "No 'origin' remote configured in $repo" >&2
     return 1
   }

@@ -1,48 +1,86 @@
 # Orca adapter
 
-This directory contains Orca-specific glue. The factory workflow and agent instructions live outside this directory.
+This directory contains Orca-specific glue. The factory workflow, contracts, agent instructions and deterministic coordinator live outside this directory (`factory-spec/`, `scripts/`).
 
 ## Global configuration, multiple projects
 
-The factory repository holds the process definition, agent instructions, contracts, policies and per-run state (`.factory/runs/<repo-id>/<issue>/`). It is **not** copied into application repositories.
+The factory repository holds the process definition, agent instructions, contracts, policies, coordinator and per-run state (`.factory/runs/<repo-id>/<issue>/`). It is **not** copied into application repositories.
 
-There is **no per-project configuration**. One global `config/factory.env` holds the factory's own service credentials and provider settings:
+There is **no per-project configuration**. One global `config/factory.env` holds the factory's own service credentials and provider settings; process environment variables override file values and `FACTORY_ENV_FILE` can point to another file:
 
 - SCM provider is detected from the target working folder's `git origin` remote (`GITHUB_HOST`, `GITLAB_BASE_URL` identify the hosts) and the matching `GITHUB_TOKEN` / `GITLAB_TOKEN` is used.
-- Issue tracker is selected from the issue ID: `PROJ-123` -> Jira (global `JIRA_BASE_URL` / `JIRA_TOKEN` / optional `JIRA_EMAIL`); `42` or `#42` -> GitHub Issues in the GitHub origin repo (global `GITHUB_TOKEN`). `--tracker jira|github` overrides inference.
+- Issue tracker is selected from the issue ID: `PROJ-123` -> Jira (global `JIRA_BASE_URL` / `JIRA_TOKEN` / optional `JIRA_EMAIL`); `42` or `#42` -> GitHub Issues in the GitHub origin repo (global `GITHUB_TOKEN`). `--tracker jira|github` overrides inference. GitLab origins have no GitHub Issues, so use a Jira issue.
 - Notification channel is global: `NOTIFICATION_PROVIDER=teams|google_chat` (or inferred when only one webhook is set).
+- Runtime tuning (retries, backoff, timeouts, test allowlist, git author, model overrides) is documented in `config/factory.env.example`.
 
-Example for `simple-pos`:
+Example:
 
 ```bash
 ./adapters/orca/bin/factory-start \
   --workdir ~/workspace/simple-pos \
-  --issue 1 \
-  --objective "Implement issue 1 and prepare a Merge Request"
+  --issue 1
 ```
 
-`factory-start` is the single entry point for the validation phase:
+`--objective` is optional (defaults to the issue reference/title), as are `--tracker` and `--sdd`.
 
-1. loads `config/factory.env` (or `FACTORY_ENV_FILE`; process environment overrides file values);
+## One-command end-to-end flow
+
+`factory-start` is the single entry point for the complete workflow:
+
+1. loads `config/factory.env` (or `FACTORY_ENV_FILE`);
 2. resolves `origin` from the working folder and derives provider, host, repository path and run namespace (`<host>__<path-with-__>`);
 3. locates the SDD (`--sdd` override, or conventional paths via `scripts/find_sdd.py`);
-4. fetches the issue via `scripts/fetch_issue.py` and writes a provider-neutral snapshot (`issue.json`, `issue.md`) into `.factory/runs/<repo-id>/<issue>/inputs/`;
-5. copies the SDD to `inputs/sdd.md` (hashes recorded in `run.json`);
-6. creates an Orca Run and a spec-validation Task whose spec references role instructions, snapshots and output directory by **absolute path** (the worker worktree is the target repo);
-7. launches the supervised validation worker automatically (use `--no-worker` to skip this);
-8. refuses to create a second Run for an existing `run.json`.
+4. fetches the issue via `scripts/fetch_issue.py` and freezes provider-neutral snapshots (`issue.json`, `issue.md`) plus `sdd.md` and hashes in `.factory/runs/<repo-id>/<issue>/inputs/`;
+5. creates an Orca Run and `run.json`, initializes `state.json` and refuses to create a duplicate Run if `run.json` already exists;
+6. launches `scripts/factory_coordinator.py` (exec'd so signals release its lock cleanly).
 
-`start-spec-validator` only retries/relaunches the validation worker if automatic launch failed or `--no-worker` was used. It resolves the same run directory from `--workdir` and `--issue`, verifies the target repo, snapshots and instructions, then starts the worker with `--worktree path:<target-repo>`.
+The coordinator drives every phase, pausing for human gates and resuming later:
 
-For notifications, `scripts/notify.py` posts to the globally selected provider webhook and emits a JSON receipt (`notification.json`).
+- `spec_validation`, `feasibility`, `planning` (human approval of the plan and hash before implementation);
+- `implementation` in a dedicated Orca worktree/branch created with `orca-ide worktree create --repo path:<repo> --name ... --branch ... --setup skip --no-parent`, with coordinator-captured commits and diff;
+- `testing` by a deterministic runner using the approved plan's allowlisted `test_commands` (shell metacharacters rejected; failures loop back to implementation);
+- `independent_review` with bounded remediation cycles;
+- `mr_creation` after explicit human approval, pushing the branch and creating an idempotent GitHub PR / GitLab MR via `scripts/publish_scm.py` with a full traceability description;
+- `notification` via `scripts/notify.py` with an idempotent `notification.json` receipt.
 
-Verified local CLI facts supplied by the operator:
-- Orca IDE 1.4.319
-- installed agent ID: `opencode2`
-- OpenCode 2.4.5
-- `run-create --objective`
-- `task-create --spec` or `--spec-file`, `--deps` accepts a JSON array
-- `worker-start` accepts `--task`, `--agent`, `--model`, `--effort`, `--worktree`, `--timeout-ms`, `--run`
-- `gate-create --task --question [--options JSON_ARRAY]`
+For each worker phase the coordinator creates an Orca Task (`task-create --spec-file ...`), launches a worker (`worker-start --task ... --run ... --agent ... --model ... --worktree path:...`), polls `worker-show` / `task-list`, validates output contracts and evidence, and persists attempts/receipts. On restart it discovers existing Tasks/dispatches by deterministic title and adopts them instead of duplicating work.
 
-Do not assume the runtime understands `factory-spec/workflows/issue-to-mr.yaml`; it is interpreted by our coordinator.
+`factory-start --no-worker` only freezes snapshots and initializes the Run/state without running the coordinator.
+
+Use `factory-resume` (or the backward-compatible `start-spec-validator` alias) to continue:
+
+```bash
+# approve plan or MR/PR publication
+./adapters/orca/bin/factory-resume --workdir ~/workspace/simple-pos --issue 1 --approve
+# reject with reason
+./adapters/orca/bin/factory-resume --workdir ~/workspace/simple-pos --issue 1 --reject --answer "reason"
+# answer blocking questions
+./adapters/orca/bin/factory-resume --workdir ~/workspace/simple-pos --issue 1 --answer "answer"
+# or --answer-file PATH; retry failed phase after fixing config:
+./adapters/orca/bin/factory-resume --workdir ~/workspace/simple-pos --issue 1 --retry
+```
+
+Without flags, `factory-resume` resumes an interrupted run or picks up a gate already resolved directly in Orca. A pending gate can be listed/viewed with Orca's orchestration commands.
+
+Run status: `python3 scripts/factory_coordinator.py status --run-dir .factory/runs/<repo-id>/<issue>`.
+
+Run artifacts include `run.json`, `state.json`, `events.jsonl`, `inputs/`, `outputs/<phase>/`, `outputs/history/`, `tasks/`, `receipts/` and `approved/`. Tokens and webhook URLs are never written to artifacts or passed in command-line arguments (push auth uses git config environment variables).
+
+## Orca CLI facts used
+
+Verified against Orca CLI 1.4.x (`orca-ide`):
+
+- `orchestration run-create --objective ... --json` -> `result.runId`
+- `orchestration task-create --spec-file ... --task-title ... --run ... --json` -> `result.taskId`
+- `orchestration task-list --run ... --full --json` -> `result.tasks` (worker result is a JSON string)
+- `orchestration worker-start --task ... --agent ... --model ... --worktree path:... --timeout-ms ... --json` -> `result.dispatchId`
+- `orchestration worker-show --dispatch ... --json` -> `result.state` (`succeeded` / `failed` etc.); Workers call `worker_done` automatically when finished.
+- `orchestration gate-create --task ... --question ... [--options JSON] --json` -> `result.gateId`
+- `orchestration gate-list --run ... --json`, `orchestration gate-resolve --id ... --resolution ... --json`
+- Top-level `orca-ide worktree ps --json`, `orca-ide repo add --path ... --json`, `orca-ide worktree create ... --json`
+
+Do not assume the runtime understands `factory-spec/workflows/issue-to-mr.yaml`; the coordinator interprets that contract and performs the corresponding operations.
+
+## Tests
+
+`python3 tests/test_factory_e2e.py` exercises the flow with a stateful fake `orca-ide`, a real temporary git repo/bare remote and mock HTTP endpoints for GitHub, GitLab, Jira, Google Chat and Teams, including human gates, review cycles, test loops, notifications, restarts and idempotency.
