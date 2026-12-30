@@ -206,6 +206,17 @@ def split_allowlist():
     return list(DEFAULT_TEST_ALLOWLIST)
 
 
+REVIEW_SEVERITIES = {"critical", "high", "medium", "low", "info"}
+
+
+def blocking_review_severities():
+    raw = os.environ.get("FACTORY_REVIEW_BLOCKING_SEVERITIES", "").strip()
+    if not raw:
+        return {"critical", "high"}
+    values = {part.strip().lower() for part in raw.split(",") if part.strip()}
+    return values or {"critical", "high"}
+
+
 def parse_models(factory_root):
     roles = {}
     agent_cli = "opencode2"
@@ -276,7 +287,154 @@ def validate_test_command(command, allowlist=None):
         raise AttemptValidationError(
             f"Test executable {program!r} is not allowlisted. Allowed: {', '.join(allowlist)}"
         )
+    option_tokens = []
+    saw_module = has_script = False
+    for token in argv[1:]:
+        if token == "-m":
+            saw_module = True
+            break
+        if not token.startswith("-"):
+            has_script = True
+            break
+        option_tokens.append(token)
+
+    def cluster_has(letter):
+        return any(
+            re.fullmatch(r"-[A-Za-z]+", tok) and letter in tok[1:]
+            for tok in option_tokens
+        )
+
+    def reject_inline():
+        raise AttemptValidationError(
+            f"Test command must run a test suite or script, not inline code: {command}"
+        )
+
+    if allowed in ("python", "python3"):
+        if cluster_has("c") or any(tok.startswith("-c") for tok in option_tokens):
+            reject_inline()
+        if not saw_module and not has_script:
+            reject_inline()
+    elif allowed == "node":
+        if any(
+            tok in ("-e", "--eval", "-p", "--print")
+            or tok.startswith("--eval=") or tok.startswith("--print=")
+            for tok in option_tokens
+        ):
+            reject_inline()
+        if not saw_module and not has_script:
+            reject_inline()
+    elif allowed in ("bash", "sh"):
+        if cluster_has("c") or any(tok == "-s" for tok in option_tokens):
+            reject_inline()
+        if not has_script:
+            reject_inline()
+    elif allowed == "php":
+        if any(tok == "-r" or tok.startswith("-r") for tok in option_tokens):
+            reject_inline()
+        if not has_script:
+            reject_inline()
     return argv
+
+
+def detect_test_count(output):
+    """Best-effort parse of combined test output for the number of tests run.
+
+    Returns the total detected, 0 when a runner clearly ran none, or None when
+    the output matches no known test-runner format.
+    """
+    if not output:
+        return None
+    total = 0
+    matched = False
+
+    surefire = [int(n) for n in re.findall(r"Tests run: (\d+)", output)]
+    if surefire:
+        matched = True
+        total += max(surefire)
+
+    dotnet = re.findall(r"Failed: (\d+), Passed: (\d+)", output)
+    if dotnet:
+        matched = True
+        total += max(int(a) + int(b) for a, b in dotnet)
+    dotnet_total = [] if dotnet else re.findall(r"Total tests: (\d+)", output)
+    if dotnet_total:
+        matched = True
+        total += max(int(n) for n in dotnet_total)
+
+    jest = re.findall(r"Tests:\s+[^\n]*?(\d+)\s+total", output)
+    if jest:
+        matched = True
+        total += max(int(n) for n in jest)
+
+    vitest = re.findall(r"Tests\s+(\d+) passed", output)
+    if vitest:
+        matched = True
+        total += max(int(n) for n in vitest)
+
+    mocha = re.findall(r"(\d+) passing", output)
+    if mocha:
+        matched = True
+        total += max(int(n) for n in mocha)
+
+    rspec = re.findall(r"(\d+) examples?,", output)
+    if rspec:
+        matched = True
+        total += max(int(n) for n in rspec)
+
+    phpunit = re.findall(r"OK \((\d+) tests", output) or \
+        re.findall(r"Tests: (\d+), Assertions:", output)
+    if phpunit:
+        matched = True
+        total += max(int(n) for n in phpunit)
+
+    cargo = re.findall(r"test result: \w+\.\s*(\d+) passed(?:;\s*(\d+) failed)?", output)
+    if cargo:
+        matched = True
+        total += sum(int(p) + int(f or 0) for p, f in cargo)
+
+    unittest_runs = [int(n) for n in re.findall(r"Ran (\d+) tests?", output)]
+    if unittest_runs:
+        matched = True
+        total += max(unittest_runs)
+
+    go_pass = len(re.findall(r"(?m)^--- PASS:", output))
+    go_run = len(re.findall(r"(?m)^=== RUN", output))
+    go_ok = len(re.findall(r"(?m)^ok\s", output))
+    go_fail = len(re.findall(r"(?m)^FAIL\s+\S", output))
+    go_no_files = len(re.findall(r"(?m)^\?\s+\S+.*\[no test files\]", output))
+    if go_pass or go_run:
+        matched = True
+        total += max(go_pass, go_run)
+    elif go_ok or go_fail:
+        matched = True
+        total += go_ok + go_fail
+    elif go_no_files:
+        matched = True
+
+    if re.search(r"no tests ran", output):
+        matched = True
+    else:
+        summary_lines = [
+            line for line in re.findall(r"(?m)^=+\s*(.*?)\s*=+\s*$", output)
+            if re.search(
+                r"\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed|deselected)\b", line
+            )
+        ]
+        summary_lines += re.findall(
+            r"(?m)^\s*((?:\d+\s+"
+            r"(?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?)"
+            r"\s*(?:,\s*)?)+?)\s*in\s+[\d.]+s\s*$",
+            output,
+        )
+        if summary_lines:
+            line = summary_lines[-1]
+            pytest_counts = re.findall(r"(\d+)\s+(?:passed|failed|errors?)\b", line)
+            matched = True
+            total += sum(int(n) for n in pytest_counts)
+
+    if not matched:
+        return None
+    return total
 
 
 class Factory:
@@ -1746,7 +1904,7 @@ Required files in {out_dir}:
    - `questions`: list of question objects; must be empty or contain no blocking questions when READY
    - `implementation_steps`: non-empty ordered list of concrete implementation steps
    - `test_plan`: concrete test strategy (non-empty string or list)
-   - `test_commands`: non-empty list of executable test command strings runnable from the repository root without shell operators (;, |, &, >, <, backticks, $(), etc.). Use only commands whose executable is in this allowlist: {allowlist}. Examples: "python3 -m pytest -q", "npm test", "go test ./...".
+   - `test_commands`: non-empty list of executable test command strings runnable from the repository root without shell operators (;, |, &, >, <, backticks, $(), etc.). Use only commands whose executable is in this allowlist: {allowlist}. Commands must execute the project's real test suite and print a test summary/count; inline code or no-script interpreter invocations (such as `python3 -c`, `node -e`, `php -r`, bare `python3`) are rejected. Examples: "python3 -m pytest -q", "npm test", "go test ./...".
    - `rollback_or_migration_plan`: concrete rollback/migration plan
    - `requirements_traceability`: mapping/list tying requirements and acceptance criteria to steps/tests
 """
@@ -1790,6 +1948,7 @@ Make real code/test changes in the working worktree; an empty diff is rejected.
             developer_model = impl.get("model") or model_for_role(self.factory_root, "developer")
             reviewer_model = attempt.get("model") or model_for_role(self.factory_root, "independent_reviewer")
             provider = provider_for_model(reviewer_model)
+            blocking = ", ".join(sorted(blocking_review_severities()))
             spec = base + f"""
 Task: Perform an adversarial, independent review. Do NOT modify repository files and do NOT implement fixes.
 
@@ -1813,8 +1972,10 @@ Required files in {out_dir}:
    - `evidence`: non-empty list of concrete evidence
    - `questions`: list of question objects (empty when none)
    - `reviewer`: {{"model":"{reviewer_model}","provider":"{provider}"}}
-   - `requirement_traceability`: list/map showing how each MUST requirement and acceptance criterion is implemented/verified
+   - `requirement_traceability`: list/map showing how each MUST requirement and acceptance criterion is implemented/verified; it must list every FR/AC/NFR ID from the SDD
    - `findings`: list of objects {{"severity":"critical|high|medium|low|info","file":"...","line":0,"description":"...","required_change":"..."}} (empty only when APPROVED)
+
+Rules: APPROVED is not allowed while unresolved findings of severity {blocking} exist. Evidence must cite the changed files with line numbers. Check test-results.json `test_evidence`/`tests_detected`: request changes if the tests did not really run or do not cover the MUST requirements.
 The implementation model is {developer_model}; state model/provider identity exactly as provided above.
 """
         else:
@@ -1906,6 +2067,25 @@ The implementation model is {developer_model}; state model/provider identity exa
         self.state["phases"]["feasibility"]["result"] = report
         return {"action": "advance", "next": "planning", "phase_result": report}
 
+    def _sdd_requirement_ids(self):
+        sdd = self.run_dir / "inputs" / "sdd.md"
+        if not sdd.is_file():
+            return set()
+        return set(re.findall(
+            r"\b(?:FR|AC|NFR)-\d+\b", sdd.read_text(encoding="utf-8", errors="replace")
+        ))
+
+    def _require_sdd_id_coverage(self, traceability, artifact_name):
+        ids = self._sdd_requirement_ids()
+        if not ids:
+            return
+        found = set(re.findall(r"\b(?:FR|AC|NFR)-\d+\b", json.dumps(traceability)))
+        missing = sorted(ids - found)
+        if missing:
+            raise AttemptValidationError(
+                f"{artifact_name} does not cover SDD requirement IDs: {', '.join(missing)}"
+            )
+
     def _plan_hash(self, plan_json_path, technical_plan_path):
         return sha256_bytes(
             Path(plan_json_path).read_bytes() + b"\n---\n" + Path(technical_plan_path).read_bytes()
@@ -1927,6 +2107,9 @@ The implementation model is {developer_model}; state model/provider identity exa
             raise AttemptValidationError("plan.json READY requires rollback_or_migration_plan")
         if "requirements_traceability" not in plan or plan.get("requirements_traceability") in (None, [], {}):
             raise AttemptValidationError("plan.json READY requires requirements_traceability")
+        self._require_sdd_id_coverage(
+            plan["requirements_traceability"], "plan.json requirements_traceability"
+        )
         if any(isinstance(q, dict) and q.get("blocking") for q in plan.get("questions") or []):
             raise AttemptValidationError("plan.json READY cannot contain blocking questions")
         commands = plan.get("test_commands")
@@ -2097,9 +2280,35 @@ The implementation model is {developer_model}; state model/provider identity exa
         status = self.require_common(review, {"APPROVED", "CHANGES_REQUESTED"}, "independent_review")
         if "requirement_traceability" not in review or review.get("requirement_traceability") in (None, [], {}):
             raise AttemptValidationError("review.json requires requirement_traceability")
+        self._require_sdd_id_coverage(
+            review["requirement_traceability"], "review.json requirement_traceability"
+        )
         findings = review.get("findings")
         if not isinstance(findings, list):
             raise AttemptValidationError("review.json requires 'findings' list")
+        for finding in findings:
+            if not isinstance(finding, dict) or \
+                    str(finding.get("severity", "")).lower() not in REVIEW_SEVERITIES:
+                raise AttemptValidationError(
+                    "review.json findings must be objects with severity in "
+                    "critical|high|medium|low|info"
+                )
+        changed_path = (
+            self.run_dir / "outputs" / "implementation" / "changed-files-authoritative.json"
+        )
+        changed = read_json(changed_path, default={}) if changed_path.is_file() else {}
+        changed_files = [
+            item["path"]
+            for item in changed.get("files") or []
+            if isinstance(item, dict) and item.get("path")
+        ]
+        if changed_files:
+            evidence_blob = json.dumps(review.get("evidence") or [])
+            if not any(path in evidence_blob for path in changed_files):
+                raise AttemptValidationError(
+                    "review.json evidence must reference at least one changed file from "
+                    "the implementation"
+                )
         reviewer_model = attempt.get("model") or model_for_role(self.factory_root, "independent_reviewer")
         reviewer_provider = provider_for_model(reviewer_model)
         reviewer_meta = review.get("reviewer")
@@ -2126,10 +2335,16 @@ The implementation model is {developer_model}; state model/provider identity exa
         atomic_write_json(out_dir / "independence.json", independence)
         self.state["independence"] = independence
         if status == "APPROVED":
-            critical = [f for f in findings if str(f.get("severity", "")).lower() == "critical"]
-            if critical:
+            blocking = blocking_review_severities()
+            unresolved = sorted({
+                str(f.get("severity", "")).lower()
+                for f in findings
+                if str(f.get("severity", "")).lower() in blocking
+            })
+            if unresolved:
                 raise AttemptValidationError(
-                    "review.json cannot be APPROVED with unresolved critical findings"
+                    f"review.json cannot be APPROVED with unresolved "
+                    f"{'/'.join(unresolved)} findings"
                 )
             self.state["phases"]["independent_review"]["result"] = {
                 "status": status,
@@ -2193,6 +2408,9 @@ The implementation model is {developer_model}; state model/provider identity exa
         logs_dir = out_dir / "test-logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
         timeout = env_int("FACTORY_TEST_COMMAND_TIMEOUT_SECONDS", 1800)
+        require_evidence = os.environ.get("FACTORY_REQUIRE_TEST_EVIDENCE", "").strip().lower() in (
+            "1", "true", "yes",
+        )
         results = []
         failures = []
         env = os.environ.copy()
@@ -2210,7 +2428,7 @@ The implementation model is {developer_model}; state model/provider identity exa
             try:
                 proc = subprocess.run(
                     argv, cwd=str(worktree), capture_output=True, text=True,
-                    timeout=timeout, env=env,
+                    timeout=timeout, env=env, stdin=subprocess.DEVNULL,
                 )
                 stdout, stderr, exit_code = proc.stdout, proc.stderr, proc.returncode
             except FileNotFoundError as exc:
@@ -2231,25 +2449,36 @@ The implementation model is {developer_model}; state model/provider identity exa
             stderr_log = logs_dir / f"command-{index}.stderr.log"
             atomic_write(stdout_log, stdout or "")
             atomic_write(stderr_log, stderr or "")
-            cmd_status = "PASS" if exit_code == 0 else "FAIL"
+            tests_detected = detect_test_count((stdout or "") + "\n" + (stderr or ""))
+            fail_reason = None
+            if exit_code == 0 and tests_detected == 0:
+                fail_reason = "command exited 0 but ran no tests"
+            elif exit_code == 0 and tests_detected is None and require_evidence:
+                fail_reason = (
+                    "command exited 0 but could not confirm that any tests ran "
+                    "(FACTORY_REQUIRE_TEST_EVIDENCE is enabled)"
+                )
+            cmd_status = "PASS" if exit_code == 0 and fail_reason is None else "FAIL"
             entry = {
                 "command": command,
                 "argv": argv,
                 "exit_code": exit_code,
                 "status": cmd_status,
+                "tests_detected": tests_detected,
                 "timed_out": timed_out,
                 "duration_seconds": duration,
                 "stdout_log": str(stdout_log),
                 "stderr_log": str(stderr_log),
             }
             results.append(entry)
-            if exit_code != 0:
+            if cmd_status != "PASS":
                 tail = (stderr or stdout or "").strip()[-1000:]
                 failures.append({
                     "command": command,
                     "exit_code": exit_code,
                     "timed_out": timed_out,
-                    "output_tail": tail,
+                    "reason": fail_reason,
+                    "output_tail": (f"{fail_reason}\n{tail}" if fail_reason else tail),
                 })
         return results, failures
 
@@ -2309,6 +2538,18 @@ The implementation model is {developer_model}; state model/provider identity exa
                 return self.stop_phase(phase, "BLOCKED", str(exc))
             status = "PASS" if not failures else "FAIL"
             head = self.git(worktree, ["rev-parse", "HEAD"]).stdout.strip()
+            tests_detected_total = sum(
+                r["tests_detected"] for r in results if isinstance(r["tests_detected"], int)
+            )
+            test_evidence = (
+                "verified"
+                if results and all(
+                    (r["tests_detected"] or 0) > 0
+                    for r in results
+                    if r["status"] == "PASS"
+                )
+                else "unverified"
+            )
             test_results = {
                 "status": status,
                 "summary": (
@@ -2318,12 +2559,15 @@ The implementation model is {developer_model}; state model/provider identity exa
                 ),
                 "artifacts": ["test-results.json", "test-report.md"],
                 "evidence": [
-                    f"Command `{r['command']}` exited {r['exit_code']} ({r['status']})"
+                    f"Command `{r['command']}` exited {r['exit_code']} ({r['status']}, "
+                    f"tests_detected={r['tests_detected']})"
                     for r in results
                 ],
                 "questions": [],
                 "commands": results,
                 "failures": failures,
+                "test_evidence": test_evidence,
+                "tests_detected_total": tests_detected_total,
                 "executed_at": now_iso(),
                 "commit": head,
                 "attempt": attempt_no,
@@ -2333,6 +2577,7 @@ The implementation model is {developer_model}; state model/provider identity exa
                 f"# Test report — attempt {attempt_no}",
                 "",
                 f"- Status: **{status}**",
+                f"- Test evidence: **{test_evidence}** ({tests_detected_total} test(s) detected)",
                 f"- Commit: `{head}`",
                 f"- Executed at: {test_results['executed_at']}",
                 "",
@@ -2341,7 +2586,8 @@ The implementation model is {developer_model}; state model/provider identity exa
             ]
             for item in results:
                 report_lines.append(
-                    f"- `{item['command']}` -> exit {item['exit_code']} ({item['status']}, {item['duration_seconds']}s)"
+                    f"- `{item['command']}` -> exit {item['exit_code']} ({item['status']}, "
+                    f"{item['duration_seconds']}s, tests_detected={item['tests_detected']})"
                 )
                 report_lines.append(f"  - stdout: `{item['stdout_log']}`")
                 report_lines.append(f"  - stderr: `{item['stderr_log']}`")
@@ -2498,10 +2744,18 @@ The implementation model is {developer_model}; state model/provider identity exa
             "## Test evidence",
             "",
             f"- Status: **{tests.get('status', 'UNKNOWN')}** — {tests.get('summary', '')}",
+            f"- Evidence: **{tests.get('test_evidence', 'unverified')}** — "
+            f"{tests.get('tests_detected_total')} test(s) detected",
         ]
         for item in tests.get("commands") or []:
             lines.append(
-                f"- `{item.get('command')}` -> exit {item.get('exit_code')} ({item.get('status')})"
+                f"- `{item.get('command')}` -> exit {item.get('exit_code')} ({item.get('status')}, "
+                f"tests_detected={item.get('tests_detected')})"
+            )
+        if tests.get("test_evidence") != "verified":
+            lines.append(
+                "- Warning: test evidence is unverified — the test commands did not all "
+                "report a positive detected test count. Human review should confirm tests ran."
             )
         review_result = review.get("status") or "UNKNOWN"
         lines += [
@@ -2565,6 +2819,14 @@ The implementation model is {developer_model}; state model/provider identity exa
                 warning = (
                     "\n\nNote: review independence is degraded (same provider or model between "
                     "implementation and reviewer). Human approval is required before publishing."
+                )
+            tests = read_json(
+                self.run_dir / "outputs" / "testing" / "test-results.json", default={}
+            )
+            if tests.get("test_evidence") == "unverified":
+                warning += (
+                    "\n\nNote: test evidence is unverified — the test commands did not all "
+                    "report a detected test count. Confirm tests really ran before approving."
                 )
             question = (
                 f"Approve creating the merge/pull request for {self.run.get('issue_ref')}?\n\n"

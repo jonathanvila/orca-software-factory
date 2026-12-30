@@ -264,9 +264,11 @@ if cmd == "worker-show":
                 "evidence": ["plan derived from SDD"], "questions": [],
                 "implementation_steps": ["Update app.txt"],
                 "test_plan": "Run unittest suite",
-                "test_commands": ["python3 -m unittest discover -s tests"],
+                "test_commands": scenario.get("test_commands") or [
+                    "python3 -m unittest discover -s tests"
+                ],
                 "rollback_or_migration_plan": "Revert the branch commit",
-                "requirements_traceability": [{"requirement": "R1", "steps": [1]}],
+                "requirements_traceability": [{"requirement": "FR-1", "steps": [1]}],
             })
         elif phase == "implementation":
             n = int(scenario.get("impl_runs", 0)) + 1
@@ -296,12 +298,12 @@ if cmd == "worker-show":
                 write_json("review.json", {
                     "status": "CHANGES_REQUESTED", "summary": "Fix requested",
                     "artifacts": ["review-report.md", "review.json"],
-                    "evidence": ["diff inspected"], "questions": [],
+                    "evidence": ["app.txt:1 diff inspected"], "questions": [],
                     "reviewer": {
                         "model": d.get("model"),
                         "provider": str(d.get("model", "")).split("/")[0],
                     },
-                    "requirement_traceability": [{"requirement": "R1", "status": "needs fix"}],
+                    "requirement_traceability": [{"requirement": "FR-1", "status": "needs fix"}],
                     "findings": [{
                         "severity": "high", "file": "app.txt", "line": 1,
                         "description": "Needs fix", "required_change": "Update app.txt",
@@ -312,12 +314,12 @@ if cmd == "worker-show":
                 write_json("review.json", {
                     "status": "APPROVED", "summary": "Approved",
                     "artifacts": ["review-report.md", "review.json"],
-                    "evidence": ["diff and tests verified"], "questions": [],
+                    "evidence": ["app.txt:1 diff and tests verified"], "questions": [],
                     "reviewer": {
                         "model": d.get("model"),
                         "provider": str(d.get("model", "")).split("/")[0],
                     },
-                    "requirement_traceability": [{"requirement": "R1", "status": "covered"}],
+                    "requirement_traceability": [{"requirement": "FR-1", "status": "covered"}],
                     "findings": [],
                 })
                 (odir / "review-report.md").write_text("# Review\n\nApproved.\n")
@@ -1438,6 +1440,265 @@ def test_test_command_validation():
         raise AssertionError(f"expected command rejection: {bad!r}")
 
 
+def test_inline_test_commands_rejected():
+    sys.path.insert(0, str(FACTORY_REPO / "scripts"))
+    import factory_coordinator as fc
+
+    rejected = [
+        "python3 -c pass",
+        "python3 -Bc pass",
+        "python3",
+        "node -e 1",
+        "node --eval=1",
+        "bash -c true",
+        "sh -ec true",
+        "bash",
+        "php -r echo",
+    ]
+    for bad in rejected:
+        try:
+            fc.validate_test_command(bad)
+        except fc.AttemptValidationError:
+            continue
+        raise AssertionError(f"expected command rejection: {bad!r}")
+    accepted = [
+        "python3 -m unittest discover -s tests",
+        "python3 -m pytest -q -c pytest.ini",
+        "npm test -- --watch=false",
+        "bash scripts/test.sh",
+        "node test/run.js",
+    ]
+    for good in accepted:
+        assert fc.validate_test_command(good), good
+
+
+def test_detect_test_count():
+    sys.path.insert(0, str(FACTORY_REPO / "scripts"))
+    import factory_coordinator as fc
+
+    cases = [
+        ("===== 5 passed in 0.1s =====", 5),
+        ("5 passed in 0.12s", 5),
+        ("3 passed, 1 skipped in 0.20s", 3),
+        ("2 failed, 4 passed, 1 warning in 1.02s", 6),
+        ("no tests ran in 0.01s", 0),
+        ("=================== no tests ran ===================", 0),
+        ("Ran 3 tests in 0.01s\n\nOK\n", 3),
+        ("Ran 0 tests in 0.00s\n\nOK\n", 0),
+        ("Tests run: 7, Failures: 1, Errors: 0, Skipped: 0", 7),
+        ("test result: ok. 2 passed; 0 failed\n"
+         "test result: ok. 3 passed; 0 failed", 5),
+        ("?   \texample/pkg/a\t[no test files]\n"
+         "?   \texample/pkg/b\t[no test files]", 0),
+        ("Tests:       5 passed, 5 total", 5),
+        ("42 passing (1s)", 42),
+        ("10 examples, 2 failures", 10),
+        ("OK (9 tests, 9 assertions)", 9),
+        ("Passed!  - Failed: 1, Passed: 4, Skipped: 0", 5),
+        ("Total tests: 11", 11),
+        ("Passed!  - Failed: 1, Passed: 4, Skipped: 0\nTotal tests: 5", 5),
+        ("some unrecognised output", None),
+    ]
+    for output, expected in cases:
+        got = fc.detect_test_count(output)
+        assert got == expected, f"detect_test_count({output!r}) = {got}, want {expected}"
+
+
+def _unit_factory(base):
+    sys.path.insert(0, str(FACTORY_REPO / "scripts"))
+    import factory_coordinator as fc
+    run_dir = Path(base) / "run"
+    (run_dir / "inputs").mkdir(parents=True)
+    _save_json(run_dir / "run.json", {})
+    return fc.Factory(run_dir)
+
+
+def test_run_test_commands_evidence():
+    base = Path(tempfile.mkdtemp(prefix="factory-testevidence-", dir="/tmp/opencode"))
+    try:
+        factory = _unit_factory(base)
+        worktree = base / "wt"
+        (worktree / "tests").mkdir(parents=True)
+        (worktree / "checks.py").write_text("print('custom checks done')\n")
+        (worktree / "zero.py").write_text("print('Ran 0 tests in 0.0s\\n\\nOK')\n")
+        out_dir = base / "out"
+
+        results, failures = factory._run_test_commands(
+            ["python3 zero.py"], worktree, out_dir, 1
+        )
+        assert results[0]["tests_detected"] == 0
+        assert results[0]["status"] == "FAIL"
+        assert "ran no tests" in failures[0]["output_tail"]
+
+        results, failures = factory._run_test_commands(
+            ["python3 checks.py"], worktree, out_dir, 1
+        )
+        assert results[0]["tests_detected"] is None
+        assert results[0]["status"] == "PASS" and not failures
+
+        os.environ["FACTORY_REQUIRE_TEST_EVIDENCE"] = "1"
+        try:
+            results, failures = factory._run_test_commands(
+                ["python3 checks.py"], worktree, out_dir, 1
+            )
+            assert results[0]["status"] == "FAIL"
+            assert "could not confirm" in failures[0]["output_tail"]
+        finally:
+            del os.environ["FACTORY_REQUIRE_TEST_EVIDENCE"]
+    finally:
+        if not os.environ.get("FACTORY_TEST_KEEP"):
+            shutil.rmtree(base, ignore_errors=True)
+
+
+def test_review_gate_validation():
+    sys.path.insert(0, str(FACTORY_REPO / "scripts"))
+    import factory_coordinator as fc
+    base = Path(tempfile.mkdtemp(prefix="factory-review-", dir="/tmp/opencode"))
+    try:
+        factory = _unit_factory(base)
+        run_dir = factory.run_dir
+        (run_dir / "inputs" / "sdd.md").write_text(
+            "# Spec\n\nFR-1: feature.\nFR-10: another feature.\nAC-2: tests pass.\n"
+        )
+        impl_dir = run_dir / "outputs" / "implementation"
+        impl_dir.mkdir(parents=True)
+        _save_json(impl_dir / "changed-files-authoritative.json", {
+            "files": [{"status": "M", "path": "app.txt"}],
+        })
+        out_dir = base / "out"
+        out_dir.mkdir()
+        (out_dir / "review-report.md").write_text("# Review\n")
+
+        def review_json(**overrides):
+            obj = {
+                "status": "APPROVED", "summary": "Approved",
+                "artifacts": ["review.json"],
+                "evidence": ["app.txt:1 verified"], "questions": [],
+                "reviewer": {"model": "other/model", "provider": "other"},
+                "requirement_traceability": [
+                    {"id": "FR-1"}, {"id": "FR-10"}, {"id": "AC-2"}
+                ],
+                "findings": [],
+            }
+            obj.update(overrides)
+            return obj
+
+        attempt = {"attempt": 1, "model": "other/model"}
+
+        def expect_error(obj, needle):
+            _save_json(out_dir / "review.json", obj)
+            try:
+                factory.validate_review(attempt, out_dir)
+            except fc.AttemptValidationError as exc:
+                assert needle in str(exc), f"{needle!r} not in {exc}"
+                return
+            raise AssertionError(f"expected validation error containing {needle!r}")
+
+        _save_json(out_dir / "review.json", review_json())
+        result = factory.validate_review(attempt, out_dir)
+        assert result["action"] == "advance"
+
+        expect_error(
+            review_json(findings=[{"severity": "high", "file": "app.txt", "line": 1,
+                                   "description": "bug", "required_change": "fix"}]),
+            "unresolved high",
+        )
+        expect_error(
+            review_json(findings=[{"severity": "blocker", "file": "app.txt"}]),
+            "severity",
+        )
+        _save_json(out_dir / "review.json", review_json(
+            findings=[{"severity": "medium", "file": "app.txt", "line": 2,
+                       "description": "nit", "required_change": "none"}]))
+        assert factory.validate_review(attempt, out_dir)["action"] == "advance"
+
+        expect_error(
+            review_json(requirement_traceability=[{"id": "FR-1"}]),
+            "AC-2",
+        )
+        _save_json(out_dir / "review.json", review_json(
+            requirement_traceability=[{"id": "FR-10"}, {"id": "AC-2"}]))
+        try:
+            factory.validate_review(attempt, out_dir)
+        except fc.AttemptValidationError as exc:
+            assert "FR-1" in str(exc) and "FR-10" not in str(exc), str(exc)
+        else:
+            raise AssertionError("expected missing FR-1 traceability rejection")
+        expect_error(
+            review_json(evidence=["read the diff"]),
+            "changed file",
+        )
+    finally:
+        if not os.environ.get("FACTORY_TEST_KEEP"):
+            shutil.rmtree(base, ignore_errors=True)
+
+
+def test_testing_unverified_evidence_flow():
+    with scenario_env(
+        "unverified-evidence",
+        scenario={"test_commands": ["python3 checks.py"]},
+    ) as c:
+        (c["target"] / "checks.py").write_text("print('custom checks done')\n")
+        run_cmd(["git", "-C", str(c["target"]), "add", "checks.py"],
+                cwd=c["base"], env=os.environ)
+        run_cmd(["git", "-C", str(c["target"]), "-c", "user.name=T",
+                 "-c", "user.email=t@e", "commit", "-qm", "add checks"],
+                cwd=c["base"], env=os.environ)
+        start(c)
+        out = resume(c, "--approve")
+        assert "WAITING_FOR_HUMAN (mr_creation / approval)" in out.stdout, out.stdout
+        results = _load_json(c["run_dir"] / "outputs/testing/test-results.json")
+        assert results["status"] == "PASS"
+        assert results["test_evidence"] == "unverified"
+        assert results["commands"][0]["tests_detected"] is None
+
+    with scenario_env(
+        "required-evidence",
+        scenario={"test_commands": ["python3 checks.py"]},
+        config_extra={"FACTORY_REQUIRE_TEST_EVIDENCE": "1"},
+    ) as c:
+        (c["target"] / "checks.py").write_text("print('custom checks done')\n")
+        run_cmd(["git", "-C", str(c["target"]), "add", "checks.py"],
+                cwd=c["base"], env=os.environ)
+        run_cmd(["git", "-C", str(c["target"]), "-c", "user.name=T",
+                 "-c", "user.email=t@e", "commit", "-qm", "add checks"],
+                cwd=c["base"], env=os.environ)
+        start(c)
+        out = resume(c, "--approve", check=False)
+        assert out.returncode == 1, (out.stdout, out.stderr)
+        st = state(c)
+        assert st["status"] == "BLOCKED"
+        results = _load_json(
+            c["run_dir"] / "outputs/history/testing/attempt-1/test-results.json"
+        )
+        assert results["status"] == "FAIL"
+        assert "could not confirm" in results["failures"][0]["output_tail"]
+
+
+def test_testing_zero_detected_tests_fails():
+    with scenario_env(
+        "zero-tests",
+        scenario={"test_commands": ["python3 zero.py"]},
+    ) as c:
+        (c["target"] / "zero.py").write_text("print('Ran 0 tests in 0.0s\\n\\nOK')\n")
+        run_cmd(["git", "-C", str(c["target"]), "add", "zero.py"],
+                cwd=c["base"], env=os.environ)
+        run_cmd(["git", "-C", str(c["target"]), "-c", "user.name=T",
+                 "-c", "user.email=t@e", "commit", "-qm", "add zero"],
+                cwd=c["base"], env=os.environ)
+        start(c)
+        out = resume(c, "--approve", check=False)
+        assert out.returncode == 1, (out.stdout, out.stderr)
+        st = state(c)
+        assert st["status"] == "BLOCKED"
+        results = _load_json(
+            c["run_dir"] / "outputs/history/testing/attempt-1/test-results.json"
+        )
+        assert results["status"] == "FAIL"
+        assert results["commands"][0]["tests_detected"] == 0
+        assert "ran no tests" in results["failures"][0]["output_tail"]
+
+
 def main():
     tests = [
         test_happy_path,
@@ -1463,6 +1724,12 @@ def main():
         test_interrupted_worker_resumes_without_duplicates,
         test_worker_failure_retries_and_blocks,
         test_test_command_validation,
+        test_inline_test_commands_rejected,
+        test_detect_test_count,
+        test_run_test_commands_evidence,
+        test_review_gate_validation,
+        test_testing_unverified_evidence_flow,
+        test_testing_zero_detected_tests_fails,
     ]
     only = os.environ.get("FACTORY_TEST_ONLY", "").strip()
     for test in tests:
