@@ -85,15 +85,15 @@ Run artefacts include `run.json`, `state.json`, `events.jsonl`, `inputs/`, `outp
 Usage:
 
 ```bash
-./adapters/orca/bin/factory-dashboard                        # latest run
+./adapters/orca/bin/factory-dashboard                        # overview of all runs
 ./adapters/orca/bin/factory-dashboard --run-dir .factory/runs/<repo-id>/<issue>
 ./adapters/orca/bin/factory-dashboard --workdir ~/workspace/simple-pos --issue 1
 ./adapters/orca/bin/factory-dashboard --port 8765 --no-open
 ```
 
-Options: `--run-dir`, `--workdir`/`--issue`, `--host`, `--port` (default 8765; `--port 0` picks a free port), `--open`, `--verbose`. When `orca-ide` is on PATH and the `ORCA_TERMINAL_HANDLE` environment variable is set, `--open` (the default in that case) opens the dashboard in a tab of Orca's embedded browser via `orca-ide browser tab create`.
+Options: `--run-dir`, `--workdir`/`--issue`, `--host`, `--port` (default 8765; `--port 0` picks a free port), `--open`, `--verbose`. When `orca-ide` is on PATH and the `ORCA_TERMINAL_HANDLE` environment variable is set, `--open` (the default in that case) opens the dashboard in a tab of Orca's embedded browser via `orca-ide browser tab create`. If a dashboard for this factory is already answering on the port, the command prints the existing URL (and opens it with `--open`) instead of starting a second instance.
 
-The UI shows global status and progress %, the phase pipeline with per-phase status/attempts/reports (summary, findings, questions, artefact links), the active attempt with its Orca task/dispatch, Orca workers and task states, artefacts, the events timeline, and the copyable `factory-resume` commands for pending human gates (approve/reject/answer/answer-file/retry).
+The UI shows all runs live. The "All runs" overview (the default view) lists every run under `.factory/runs` — including runs started after the dashboard — with status, current phase, last update and a "Needs you" badge for pending human gates; the header counts total/active/attention runs. Selecting a run shows its global status and progress %, the phase pipeline with per-phase status/attempts/reports (summary, findings, questions, artefact links), the active attempt with its Orca task/dispatch, Orca workers and task states, artefacts, the events timeline, and the copyable `factory-resume` commands for pending human gates (approve/reject/answer/answer-file/retry).
 
 Endpoints: `/` (UI), `/api/runs`, `/api/state?run=<id>`, `/api/artifact?run=<id>&rel=<path>`, `/api/health`.
 

@@ -191,7 +191,7 @@ The file is read as `KEY=VALUE` and never executed. Values already set in the en
 ./adapters/orca/bin/factory-dashboard [--workdir <clone> --issue <ID> | --run-dir <dir>] [--port 8765] [--open]
 ```
 
-A local, read-only web UI. It shows phases, attempts, reports, workers, artefacts, the event timeline and ready-to-copy `factory-resume` commands for pending gates. API: `/api/runs`, `/api/state`, `/api/artifact`, `/api/health`.
+A local, read-only web UI. One dashboard shows all factory runs live: an "All runs" overview lists every run under `.factory/runs` with status, phase and a "Needs you" badge when a gate or answer is pending; selecting a run opens the detail view with phases, attempts, reports, workers, artefacts, the event timeline and ready-to-copy `factory-resume` commands for pending gates. Runs are rediscovered on every request, so runs started after the dashboard appear automatically, and re-running `factory-dashboard` reuses the already-running instance instead of binding another port. API: `/api/runs`, `/api/state`, `/api/artifact`, `/api/health`.
 
 ### 7.3 Tests
 

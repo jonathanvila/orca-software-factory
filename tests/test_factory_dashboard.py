@@ -102,6 +102,121 @@ def entry_for(run_dir: Path):
     return {"id": run_dir.parent.parent.name, "run_dir": run_dir}
 
 
+def make_simple_run(base: Path, repo_id="acme__widgets", issue="7",
+                    status="IN_PROGRESS", phases=None, gate=None) -> Path:
+    run_dir = base / ".factory" / "runs" / repo_id / issue
+    run_dir.mkdir(parents=True, exist_ok=True)
+    write(run_dir / "run.json", {
+        "repository": str(base / "widgets"),
+        "issue_ref": f"#{issue}",
+        "issue_key": f"ACME-{issue}",
+        "issue_tracker": "github",
+        "sdd_mode": "local",
+        "objective": f"Objective {issue}",
+        "run_id": "",
+        "created_at": "2026-01-02T00:00:00+00:00",
+    })
+    write(run_dir / "state.json", {
+        "version": 1,
+        "status": status,
+        "current_phase": "planning",
+        "phase_order": fd.PHASES,
+        "phases": phases or {},
+        "pending_gate": gate,
+        "updated_at": "2026-01-02T00:00:10+00:00",
+    })
+    return run_dir
+
+
+def test_attention_fields_in_list_payload(base: Path):
+    waiting = make_simple_run(
+        base, issue="7", status="WAITING_FOR_HUMAN",
+        phases={"planning": {"status": "WAITING_APPROVAL"}},
+    )
+    done = make_simple_run(
+        base, issue="8", status="COMPLETED", repo_id="acme__widgets2",
+    )
+    runs = fd.list_runs_payload([
+        {"id": "acme__widgets/7", "run_dir": waiting,
+         "run": json.loads((waiting / "run.json").read_text())},
+        {"id": "acme__widgets2/8", "run_dir": done,
+         "run": json.loads((done / "run.json").read_text())},
+    ])
+    by_id = {r["id"]: r for r in runs}
+    assert by_id["acme__widgets/7"]["needs_attention"] is True
+    assert by_id["acme__widgets/7"]["waiting_for"] == "Plan approval"
+    assert by_id["acme__widgets2/8"]["needs_attention"] is False
+    assert by_id["acme__widgets2/8"]["active"] is False
+
+
+def _start_dashboard(script: Path, extra_args=()):
+    env = dict(os.environ)
+    env["FACTORY_ORCA_CLI"] = "/nonexistent-orca-cli-for-test"
+    proc = subprocess.Popen(
+        [sys.executable, str(script), "--port", "0", "--no-open"] + list(extra_args),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    lines = []
+    reader = threading.Thread(target=lambda: [lines.append(l) for l in proc.stdout], daemon=True)
+    reader.start()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not lines:
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise AssertionError(f"dashboard exited: {out} {err}")
+        time.sleep(0.05)
+    match = re.search(r"http://127\.0\.0\.1:(\d+)", "\n".join(lines))
+    assert match, f"no URL in {lines}"
+    return proc, f"http://127.0.0.1:{match.group(1)}", lines
+
+
+def _stop(proc):
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+def test_rediscovery_health_and_single_instance(base: Path):
+    factory = base / "factory"
+    (factory / "scripts").mkdir(parents=True)
+    import shutil as _shutil
+    _shutil.copy2(DASHBOARD, factory / "scripts" / "factory_dashboard.py")
+    dash_script = factory / "scripts" / "factory_dashboard.py"
+
+    first = make_simple_run(factory, issue="9")
+    proc, url, _lines = _start_dashboard(dash_script)
+    try:
+        get_json = lambda path: json.loads(urllib.request.urlopen(url + path, timeout=5).read())
+
+        health = get_json("/api/health")
+        assert health["service"] == "orca-factory-dashboard"
+        assert health["factory_root"] == str(factory.resolve())
+
+        # A run created after the server started must be discovered.
+        late = make_simple_run(factory, issue="10")
+        ids = [r["id"] for r in get_json("/api/runs")["runs"]]
+        assert "acme__widgets/10" in ids, ids
+        state = get_json("/api/state?run=acme__widgets/10")
+        assert state["status"] == "IN_PROGRESS"
+
+        # A second launch on the same port must reuse the running instance.
+        port = url.rsplit(":", 1)[1]
+        env = dict(os.environ)
+        env["FACTORY_ORCA_CLI"] = "/nonexistent-orca-cli-for-test"
+        second = subprocess.run(
+            [sys.executable, str(dash_script), "--port", port, "--no-open",
+             "--run-dir", str(first)],
+            capture_output=True, text=True, timeout=15, env=env,
+        )
+        assert second.returncode == 0, (second.stdout, second.stderr)
+        assert f"Dashboard already running: http://127.0.0.1:{port}/?run=acme__widgets/9" \
+            in second.stdout
+    finally:
+        _stop(proc)
+
+
 def test_archived_report_discovery(base: Path):
     run_dir = make_run(base)
     reports = fd.collect_reports(run_dir)
@@ -275,6 +390,8 @@ def main():
         test_archived_report_discovery,
         test_payload_and_resume_commands,
         test_sdd_drafting_report_and_reopen_command,
+        test_attention_fields_in_list_payload,
+        test_rediscovery_health_and_single_instance,
         test_http_endpoints,
     ):
         base = Path(tempfile.mkdtemp(prefix="factory-dashboard-test-", dir="/tmp/opencode"))

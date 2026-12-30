@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -604,11 +605,45 @@ def collect_run_payload(entry):
     }
 
 
+def run_attention_info(state):
+    """Derive needs_attention / waiting_for / active from state.json values."""
+    status = str(state.get("status") or "")
+    gate = state.get("pending_gate") if isinstance(state.get("pending_gate"), dict) else {}
+    phases = state.get("phases") if isinstance(state.get("phases"), dict) else {}
+    waiting_phase = gate.get("phase") or None
+    kind = str(gate.get("kind") or "")
+    waiting_status = ""
+    for name in PHASES:
+        phase_status = str((phases.get(name) or {}).get("status") or "")
+        if phase_status.startswith("WAITING"):
+            waiting_status = phase_status
+            waiting_phase = waiting_phase or name
+            break
+    needs_attention = bool(waiting_phase) or status in ("BLOCKED", "FAILED")
+    waiting_for = ""
+    if waiting_phase:
+        short = {"planning": "Plan", "mr_creation": "MR", "sdd_drafting": "SDD"}
+        label = short.get(waiting_phase) or PHASE_LABELS.get(waiting_phase, waiting_phase)
+        if not kind:
+            kind = "approval" if waiting_status.endswith("APPROVAL") else "questions"
+        if kind in ("questions", "question"):
+            waiting_for = "Answer questions"
+        elif kind == "approval":
+            waiting_for = f"{label} approval"
+        else:
+            waiting_for = "Human input required"
+    elif status in ("BLOCKED", "FAILED"):
+        waiting_for = "Retry or review the failure"
+    active = status in ("IN_PROGRESS", "RUNNING")
+    return needs_attention, waiting_for, active
+
+
 def list_runs_payload(entries):
     runs = []
     for entry in entries:
         run = entry.get("run") or {}
         state = read_json(Path(entry["run_dir"]) / "state.json", {}) or entry.get("state") or {}
+        needs_attention, waiting_for, active = run_attention_info(state)
         runs.append({
             "id": entry["id"],
             "issue_ref": run.get("issue_ref") or run.get("issue_key") or entry["id"],
@@ -619,6 +654,9 @@ def list_runs_payload(entries):
             "current_phase": state.get("current_phase") or "",
             "updated_at": state.get("updated_at") or run.get("created_at") or "",
             "created_at": run.get("created_at") or "",
+            "needs_attention": needs_attention,
+            "waiting_for": waiting_for,
+            "active": active,
         })
     return runs
 
@@ -856,6 +894,24 @@ details.report-extra summary { cursor: pointer; color: var(--muted); font-size: 
 .modal-head .path { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; flex: 1; }
 .modal pre { margin: 0; padding: 16px; overflow: auto; flex: 1; background: var(--panel-2); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .section-desc { color: var(--muted); font-size: 12px; margin: -4px 0 10px; }
+.runs-summary { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.runs-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; }
+.run-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  box-shadow: var(--shadow); padding: 16px 18px; cursor: pointer;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.run-card:hover { border-color: var(--accent); }
+.run-card.attention { border-color: color-mix(in srgb, var(--wait) 55%, var(--border)); }
+.run-card .run-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.run-card .run-issue { font-weight: 700; font-size: 15px; }
+.run-card .run-objective { color: var(--muted); font-size: 13px; }
+.run-card .run-meta { color: var(--faint); font-size: 12px; display: flex; flex-wrap: wrap; gap: 10px; }
+.need-badge {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px;
+  border-radius: 999px; font-weight: 700; font-size: 12px;
+  color: var(--wait); background: var(--wait-bg);
+}
 @media (max-width: 650px) {
   .wrap { padding: 14px 12px 40px; }
   .topbar { padding: 10px 12px; }
@@ -868,6 +924,8 @@ details.report-extra summary { cursor: pointer; color: var(--muted); font-size: 
 <body>
 <header class="topbar">
   <div class="brand"><span class="logo">◆</span> Orca Software Factory</div>
+  <button id="all-runs-btn" title="Show all runs">← All runs</button>
+  <span class="runs-summary" id="runs-summary"></span>
   <div class="run-select">
     <select id="run-select" title="Select run"></select>
     <button id="refresh-btn" title="Refresh now">Refresh</button>
@@ -911,10 +969,22 @@ const STATUS_ICONS = {
   WAITING_FOR_HUMAN: '⏸', WAITING_APPROVAL: '⏸', RETRYING: '↻',
   FAILED: '✕', BLOCKED: '✕', CHANGES_REQUESTED: '✕'
 };
+const PHASE_TITLES = {
+  sdd_drafting: 'SDD drafting',
+  spec_validation: 'SDD validation',
+  feasibility: 'Feasibility analysis',
+  planning: 'Planning',
+  implementation: 'Implementation',
+  testing: 'Testing',
+  independent_review: 'Independent review',
+  mr_creation: 'MR/PR publication',
+  notification: 'Notification'
+};
 const app = {
   runs: [], runId: null, data: null, loading: false,
   lastOk: 0, timer: null, artifactReq: 0,
 };
+function phaseTitle(name) { return PHASE_TITLES[name] || name || '—'; }
 
 function esc(value) {
   return String(value == null ? '' : value)
@@ -990,36 +1060,102 @@ function showBanner(text) {
   el.classList.add('show');
 }
 
-async function loadRuns() {
-  const data = await api('/api/runs');
-  app.runs = data.runs || [];
+function resolveSelection(data) {
   const params = new URLSearchParams(location.search);
   let wanted = params.get('run');
-  if (!wanted) {
-    try { wanted = localStorage.getItem('factory-dashboard-run'); } catch (_) {}
-  }
-  if (!wanted || !app.runs.some(r => r.id === wanted)) {
-    wanted = data.default_run || (app.runs[0] && app.runs[0].id);
-  }
+  let stored = null;
+  try { stored = localStorage.getItem('factory-dashboard-run'); } catch (_) {}
+  if (wanted === null) wanted = stored;
+  if (wanted === null) wanted = data.default_run || '';
+  if (wanted && !app.runs.some(r => r.id === wanted)) wanted = data.default_run || '';
   app.runId = wanted || null;
+}
+
+function renderRunSelect() {
   const select = document.getElementById('run-select');
+  if (document.activeElement === select) return;
   if (!app.runs.length) {
     select.innerHTML = '<option value="">No runs</option>';
     select.disabled = true;
     return;
   }
-  select.innerHTML = app.runs.map(r => {
+  select.disabled = false;
+  const options = ['<option value="">◆ All runs</option>'].concat(app.runs.map(r => {
     const label = `${r.issue_ref} · ${r.objective || r.id} — ${statusLabel(r.status)}`;
     return `<option value="${esc(r.id)}"${r.id === app.runId ? ' selected' : ''}>${esc(label)}</option>`;
-  }).join('');
-  updateUrl();
+  }));
+  select.innerHTML = options.join('');
+  select.value = app.runId || '';
 }
+
+function updateHeaderCounts() {
+  const total = app.runs.length;
+  const active = app.runs.filter(r => r.active).length;
+  const attention = app.runs.filter(r => r.needs_attention).length;
+  document.getElementById('runs-summary').textContent =
+    `${total} run${total === 1 ? '' : 's'} · ${active} active · ${attention} need attention`;
+  document.title = (attention ? `(${attention}) ` : '') + 'Orca Software Factory';
+}
+
+function fmtRel(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso).getTime();
+  if (isNaN(d)) return String(iso);
+  const sec = Math.max(0, Math.round((Date.now() - d) / 1000));
+  if (sec < 60) return sec + 's ago';
+  const min = Math.floor(sec / 60);
+  if (min < 60) return min + 'm ago';
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return hr + 'h ago';
+  return Math.floor(hr / 24) + 'd ago';
+}
+
+function shortRepo(path) {
+  const txt = String(path || '').replace(/[/\\]+$/, '');
+  return txt.split(/[/\\]/).pop() || txt || '—';
+}
+
+function renderOverview() {
+  const sorted = app.runs.slice().sort((a, b) =>
+    (b.needs_attention ? 1 : 0) - (a.needs_attention ? 1 : 0) ||
+    (b.active ? 1 : 0) - (a.active ? 1 : 0) ||
+    String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+  const cards = sorted.map(r => `
+    <div class="run-card ${r.needs_attention ? 'attention' : ''}" data-runid="${esc(r.id)}" role="button" tabindex="0">
+      <div class="run-head">
+        <span class="run-issue">${esc(r.issue_ref || r.id)}</span>
+        <span class="status-pill ${statusClass(r.status)}">${statusIcon(r.status)} ${esc(statusLabel(r.status))}</span>
+      </div>
+      ${r.needs_attention ? `<span class="need-badge">⚠ Needs you: ${esc(r.waiting_for || 'action required')}</span>` : ''}
+      <div class="run-objective">${esc(r.objective || '')}</div>
+      <div class="run-meta">
+        <span>${esc(shortRepo(r.repository))}</span>
+        <span>${esc(phaseTitle(r.current_phase))}</span>
+        <span>updated ${esc(fmtRel(r.updated_at))}</span>
+      </div>
+    </div>`).join('');
+  document.getElementById('content').innerHTML = `
+    <section class="card">
+      <h2>All runs <span class="count">${sorted.length} run${sorted.length === 1 ? '' : 's'}</span></h2>
+      <div class="section-desc">Every factory run under this factory's .factory/runs, updating live.</div>
+    </section>
+    <div class="runs-grid">${cards || '<div class="card"><div class="empty">No factory runs yet.</div></div>'}</div>`;
+  bindDynamicActions();
+}
+
+function showOverview() {
+  app.runId = null;
+  updateUrl();
+  renderRunSelect();
+  renderOverview();
+}
+
 function updateUrl() {
-  if (!app.runId) return;
   const url = new URL(location.href);
-  url.searchParams.set('run', app.runId);
+  if (app.runId) url.searchParams.set('run', app.runId);
+  else url.searchParams.delete('run');
   history.replaceState(null, '', url);
-  try { localStorage.setItem('factory-dashboard-run', app.runId); } catch (_) {}
+  try { localStorage.setItem('factory-dashboard-run', app.runId || ''); } catch (_) {}
 }
 
 async function refresh() {
@@ -1333,6 +1469,20 @@ function bindDynamicActions() {
       openArtifact(btn.dataset.artifact || '');
     });
   });
+  document.querySelectorAll('[data-runid]').forEach(card => {
+    if (card.dataset.bound) return;
+    card.dataset.bound = '1';
+    const open = () => {
+      app.runId = card.dataset.runid || null;
+      updateUrl();
+      renderRunSelect();
+      refresh();
+    };
+    card.addEventListener('click', open);
+    card.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); }
+    });
+  });
 }
 
 async function openArtifact(relPath) {
@@ -1367,23 +1517,56 @@ document.getElementById('modal-backdrop').addEventListener('click', (ev) => {
 document.addEventListener('keydown', (ev) => {
   if (ev.key === 'Escape') document.getElementById('modal-backdrop').classList.remove('show');
 });
-document.getElementById('refresh-btn').addEventListener('click', () => refresh());
+document.getElementById('refresh-btn').addEventListener('click', () => {
+  if (app.runId) refresh(); else tick();
+});
+document.getElementById('all-runs-btn').addEventListener('click', () => showOverview());
 document.getElementById('run-select').addEventListener('change', async (ev) => {
   app.runId = ev.target.value || null;
   updateUrl();
-  await refresh();
+  renderRunSelect();
+  if (app.runId) await refresh();
+  else renderOverview();
 });
+
+async function tick() {
+  try {
+    const data = await api('/api/runs');
+    app.runs = data.runs || [];
+    updateHeaderCounts();
+    renderRunSelect();
+    if (!app.runId) {
+      renderOverview();
+      document.getElementById('live-indicator').classList.remove('stale');
+      document.getElementById('live-text').textContent = 'Live · ' + new Date().toLocaleTimeString('en-GB');
+      showBanner('');
+    }
+  } catch (e) {
+    if (!app.runId) {
+      document.getElementById('live-indicator').classList.add('stale');
+      document.getElementById('live-text').textContent = 'Offline';
+      showBanner('Could not update the local server status: ' + e.message);
+    }
+  }
+  await refresh();
+}
 
 async function boot() {
   try {
-    await loadRuns();
-    await refresh();
+    const data = await api('/api/runs');
+    app.runs = data.runs || [];
+    resolveSelection(data);
+    updateHeaderCounts();
+    renderRunSelect();
+    updateUrl();
+    if (app.runId) await refresh();
+    else renderOverview();
   } catch (e) {
     showBanner('Could not load the dashboard: ' + e.message);
     document.getElementById('content').innerHTML = '<div class="card"><div class="empty">Could not load the dashboard.</div></div>';
   }
   app.timer = setInterval(() => {
-    if (!document.hidden) refresh();
+    if (!document.hidden) tick();
   }, 2000);
 }
 boot();
@@ -1393,14 +1576,55 @@ boot();
 """
 
 
+def open_in_orca(url):
+    exe = os.environ.get("FACTORY_ORCA_CLI") or shutil.which("orca-ide")
+    if not exe:
+        print("orca-ide is unavailable; open the URL in your browser.", flush=True)
+        return
+    try:
+        open_proc = subprocess.run(
+            [exe, "browser", "tab", "create", "--url", url,
+             "--worktree", f"path:{FACTORY_ROOT}", "--focus", "--json"],
+            capture_output=True, text=True, timeout=12,
+        )
+        if open_proc.returncode == 0:
+            print("Opened in a tab in Orca's embedded browser.", flush=True)
+        else:
+            detail = (open_proc.stderr or open_proc.stdout or "").strip()[:300]
+            print(f"Could not open automatically in Orca ({detail}). Open the URL in a browser.", flush=True)
+    except Exception as exc:
+        print(f"Could not open automatically in Orca ({exc}). Open the URL in a browser.", flush=True)
+
+
+def _existing_dashboard_url(host, port):
+    """URL of an already-running factory dashboard on host:port, else None."""
+    url = f"http://{host}:{port}/api/health"
+    try:
+        with urllib.request.urlopen(url, timeout=1) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return None
+    if data.get("service") != "orca-factory-dashboard":
+        return None
+    if str(data.get("factory_root") or "") != str(FACTORY_ROOT):
+        return None
+    return f"http://{host}:{port}"
+
+
 def serve(args):
-    runs, default_entry = resolve_run_from_args(
-        workdir=args.workdir, issue=args.issue, run_dir=args.run_dir,
-    )
-    if default_entry["run_dir"] not in [entry["run_dir"] for entry in runs]:
-        runs.insert(0, default_entry)
-    runs_map = {entry["id"]: entry for entry in runs}
-    default_id = default_entry["id"]
+    explicit_entry = None
+    if args.run_dir or args.workdir or args.issue:
+        _, explicit_entry = resolve_run_from_args(
+            workdir=args.workdir, issue=args.issue, run_dir=args.run_dir,
+        )
+    default_id = explicit_entry["id"] if explicit_entry else None
+
+    def current_runs():
+        runs = discover_runs()
+        if explicit_entry is not None and \
+                explicit_entry["run_dir"] not in [entry["run_dir"] for entry in runs]:
+            runs.insert(0, explicit_entry)
+        return runs, {entry["id"]: entry for entry in runs}
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "FactoryDashboard/1.0"
@@ -1432,15 +1656,22 @@ def serve(args):
                     self._send(200, "text/html; charset=utf-8", INDEX_HTML)
                     return
                 if path == "/api/health":
-                    self._send_json(200, {"ok": True, "time": utc_now_iso()})
+                    self._send_json(200, {
+                        "ok": True,
+                        "time": utc_now_iso(),
+                        "service": "orca-factory-dashboard",
+                        "factory_root": str(FACTORY_ROOT),
+                    })
                     return
                 if path == "/api/runs":
+                    runs, _runs_map = current_runs()
                     self._send_json(200, {
                         "runs": list_runs_payload(runs),
                         "default_run": default_id,
                     })
                     return
                 if path == "/api/state":
+                    _runs, runs_map = current_runs()
                     run_id = (query.get("run") or [default_id])[0]
                     entry = runs_map.get(run_id)
                     if not entry:
@@ -1449,6 +1680,7 @@ def serve(args):
                     self._send_json(200, collect_run_payload(entry))
                     return
                 if path == "/api/artifact":
+                    _runs, runs_map = current_runs()
                     run_id = (query.get("run") or [default_id])[0]
                     rel = (query.get("rel") or [""])[0]
                     entry = runs_map.get(run_id)
@@ -1486,6 +1718,26 @@ def serve(args):
 
     bind_host = args.host
     port = args.port
+    host_for_url = "127.0.0.1" if bind_host in ("0.0.0.0", "::") else bind_host
+
+    def page_url(base_url):
+        if default_id:
+            return f"{base_url}/?run={urllib.parse.quote(default_id)}"
+        return f"{base_url}/"
+
+    should_open = args.open
+    if should_open is None:
+        should_open = bool(os.environ.get("ORCA_TERMINAL_HANDLE"))
+
+    if port != 0:
+        existing = _existing_dashboard_url(host_for_url, port)
+        if existing:
+            url = page_url(existing)
+            print(f"Dashboard already running: {url}", flush=True)
+            if should_open:
+                open_in_orca(url)
+            return 0
+
     httpd = None
     last_error = None
     for candidate_port in ([0] if port == 0 else range(port, port + 21)):
@@ -1502,32 +1754,15 @@ def serve(args):
         return 2
     httpd.daemon_threads = True
     actual_port = httpd.server_address[1]
-    host_for_url = "127.0.0.1" if bind_host in ("0.0.0.0", "::") else bind_host
-    url = f"http://{host_for_url}:{actual_port}/?run={urllib.parse.quote(default_id)}"
+    url = page_url(f"http://{host_for_url}:{actual_port}")
     print(f"Orca Software Factory dashboard: {url}", flush=True)
-    print(f"Run: {default_entry['id']} (Ctrl+C to stop the dashboard)", flush=True)
+    if default_id:
+        print(f"Run: {default_id} (Ctrl+C to stop the dashboard)", flush=True)
+    else:
+        print("All runs (Ctrl+C to stop the dashboard)", flush=True)
 
-    should_open = args.open
-    if should_open is None:
-        should_open = bool(os.environ.get("ORCA_TERMINAL_HANDLE"))
     if should_open:
-        exe = os.environ.get("FACTORY_ORCA_CLI") or shutil.which("orca-ide")
-        if exe:
-            try:
-                open_proc = subprocess.run(
-                    [exe, "browser", "tab", "create", "--url", url,
-                     "--worktree", f"path:{FACTORY_ROOT}", "--focus", "--json"],
-                    capture_output=True, text=True, timeout=12,
-                )
-                if open_proc.returncode == 0:
-                    print("Opened in a tab in Orca's embedded browser.", flush=True)
-                else:
-                    detail = (open_proc.stderr or open_proc.stdout or "").strip()[:300]
-                    print(f"Could not open automatically in Orca ({detail}). Open the URL in a browser.", flush=True)
-            except Exception as exc:
-                print(f"Could not open automatically in Orca ({exc}). Open the URL in a browser.", flush=True)
-        else:
-            print("orca-ide is unavailable; open the URL in your browser.", flush=True)
+        open_in_orca(url)
     try:
         httpd.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
