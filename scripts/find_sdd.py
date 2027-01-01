@@ -4,8 +4,10 @@
 Prints the absolute path on success. Discovery order:
   1. specs/<ISSUE>/spec.md, specs/<ISSUE>.md
   2. docs/specs/<ISSUE>.md, docs/specs/<ISSUE>/spec.md
-  3. For numeric issue IDs: unique match for specs/NNN-*.md or docs/specs/NNN-*.md
-     where NNN is the issue number zero-padded to 3 digits.
+  3. A Markdown file directly under specs/ or docs/specs/ whose content
+     explicitly references the issue (issue URL, "issue #N"/"#N", or the Jira
+     key). Numbered specs/NNN-*.md candidates that do not reference the issue
+     are ignored — a spec number is not an issue number.
 
 Use --sdd on factory-start for an explicit override.
 """
@@ -13,6 +15,7 @@ Use --sdd on factory-start for an explicit override.
 import argparse
 import glob
 import os
+import re
 import sys
 
 
@@ -28,19 +31,54 @@ def find_sdd(repo, issue):
             return candidate
 
     if issue.isdigit():
+        n = str(int(issue))
+        reference = re.compile(
+            rf"issues/{n}\b"
+            rf"|\bissue[^\n]{{0,20}}?(?<!\d)#?{n}\b"
+            rf"|(?<![\w/])#{n}\b",
+            re.IGNORECASE,
+        )
         padded = f"{int(issue):03d}"
-        patterns = [
-            os.path.join(repo, "specs", f"{padded}-*.md"),
-            os.path.join(repo, "docs", "specs", f"{padded}-*.md"),
-        ]
-        matches = sorted({path for pattern in patterns for path in glob.glob(pattern) if os.path.isfile(path)})
-        if len(matches) == 1:
-            return matches[0]
-        if len(matches) > 1:
-            print("Multiple SDD candidates found; pass --sdd explicitly:", file=sys.stderr)
-            for match in matches:
-                print(f"  {match}", file=sys.stderr)
-            return None
+        numbered = {
+            path
+            for pattern in (
+                os.path.join(repo, "specs", f"{padded}-*.md"),
+                os.path.join(repo, "docs", "specs", f"{padded}-*.md"),
+            )
+            for path in glob.glob(pattern)
+        }
+    else:
+        reference = re.compile(rf"\b{re.escape(issue)}\b", re.IGNORECASE)
+        numbered = set()
+
+    ignored_names = {"template.md", "readme.md"}
+    candidates = sorted(
+        path
+        for directory in (os.path.join(repo, "specs"), os.path.join(repo, "docs", "specs"))
+        for path in glob.glob(os.path.join(directory, "*.md"))
+        if os.path.isfile(path) and os.path.basename(path).lower() not in ignored_names
+    )
+    referencing = []
+    for path in candidates:
+        try:
+            content = open(path, encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        if reference.search(content):
+            referencing.append(path)
+        elif path in numbered:
+            print(
+                f"Ignoring {path}: its number matches issue {issue} "
+                "but it does not reference the issue.",
+                file=sys.stderr,
+            )
+    if len(referencing) == 1:
+        return referencing[0]
+    if len(referencing) > 1:
+        print("Multiple SDD candidates found; pass --sdd explicitly:", file=sys.stderr)
+        for match in referencing:
+            print(f"  {match}", file=sys.stderr)
+        return None
     return ""
 
 

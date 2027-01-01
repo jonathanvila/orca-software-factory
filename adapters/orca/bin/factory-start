@@ -8,22 +8,29 @@ source "$ROOT/scripts/factory-common.sh"
 WORKDIR=""
 ISSUE=""
 OBJECTIVE=""
+REMOTE=""
 TRACKER=""
 SDD=""
 SDD_ATTACHMENT=""
+SDD_COMMENT=""
 START_WORKER=1
 
 usage() {
   cat <<EOF
 Usage: $0 --workdir /path/to/repo --issue ID [--objective TEXT] [--tracker jira|github] [--sdd PATH] [--sdd-attachment NAME] [--no-worker]
 
-  --workdir PATH   Working folder of the target git repository (alias: --repo). Its origin remote identifies the SCM repository.
+  --workdir PATH   Working folder of the target git repository (alias: --repo).
+  --remote NAME    Optional git remote that identifies the SCM repository. Overrides
+                   'git config factory.remote' and FACTORY_GIT_REMOTE; when unset the
+                   branch upstream, 'origin', or the only supported remote is used.
   --issue ID       Issue ID: Jira key (e.g. PROJ-123) or GitHub issue number (e.g. 42 or #42).
   --objective TEXT Optional human-readable objective for the Orca Run. Defaults to the issue title/reference.
   --tracker NAME   Optional explicit issue tracker: jira | github. Inferred from the issue ID when omitted.
   --sdd PATH       Optional SDD Markdown file. Discovered in the working folder when omitted.
   --sdd-attachment NAME
                    Optional Jira Markdown attachment name when no local SDD is found.
+  --sdd-comment ID  Optional GitHub issue comment ID carrying the business SDD
+                   (marker comment or <ISSUE>-SDD.md upload) when no local SDD is found.
   --no-worker      Only freeze snapshots and create the Orca Run/state; do not start the coordinator.
 
 By default this single command takes the issue through all workflow phases
@@ -38,11 +45,13 @@ EOF
 while (($#)); do
   case "$1" in
     --workdir|--repo) WORKDIR="${2:?missing working folder}"; shift 2 ;;
+    --remote) REMOTE="${2:?missing remote name}"; shift 2 ;;
     --issue) ISSUE="${2:?missing issue}"; shift 2 ;;
     --objective) OBJECTIVE="${2:?missing objective}"; shift 2 ;;
     --tracker) TRACKER="${2:?missing tracker}"; shift 2 ;;
     --sdd) SDD="${2:?missing sdd path}"; shift 2 ;;
     --sdd-attachment) SDD_ATTACHMENT="${2:?missing SDD attachment name}"; shift 2 ;;
+    --sdd-comment) SDD_COMMENT="${2:?missing SDD comment id}"; shift 2 ;;
     --no-worker) START_WORKER=0; shift ;;
     -h|--help)
       usage
@@ -56,10 +65,10 @@ command -v git >/dev/null || { echo "git not found" >&2; exit 127; }
 command -v jq >/dev/null || { echo "jq not found" >&2; exit 127; }
 command -v python3 >/dev/null || { echo "python3 not found" >&2; exit 127; }
 command -v sha256sum >/dev/null || { echo "sha256sum not found" >&2; exit 127; }
-command -v orca-ide >/dev/null || { echo "orca-ide not found" >&2; exit 127; }
 
 factory_load_env
-factory_resolve_origin "$WORKDIR"
+factory_resolve_orca_cli
+factory_resolve_origin "$WORKDIR" "$REMOTE"
 WORKDIR="$(cd "$WORKDIR" && pwd)"
 
 factory_normalize_issue "$ISSUE" "$TRACKER"
@@ -86,7 +95,13 @@ fi
 NOTIFICATION_PROVIDER_RESOLVED="$(factory_notification_provider)" || exit 2
 
 SDD_MODE="local"
-if [[ -z "$SDD" ]]; then
+if [[ -n "$SDD_COMMENT" && "$TRACKER" != "github" ]]; then
+  echo "--sdd-comment is only supported for GitHub issues" >&2
+  exit 2
+fi
+if [[ -n "$SDD_COMMENT" ]]; then
+  SDD_MODE="github_comment"
+elif [[ -z "$SDD" ]]; then
   if SDD="$(python3 "$ROOT/scripts/find_sdd.py" "$WORKDIR" "$ISSUE_KEY" 2>&1)"; then
     :
   else
@@ -95,6 +110,8 @@ if [[ -z "$SDD" ]]; then
     SDD=""
     if [[ "$FIND_SDD_STATUS" == "1" && "$TRACKER" == "jira" ]]; then
       SDD_MODE="jira_attachment"
+    elif [[ "$FIND_SDD_STATUS" == "1" && "$TRACKER" == "github" ]]; then
+      SDD_MODE="github_comment"
     else
       echo "$FIND_SDD_MESSAGE" >&2
       exit 2
@@ -133,18 +150,29 @@ ISSUE_SHA256="$(sha256sum "$ISSUE_SNAPSHOT" | awk '{print $1}')"
 SDD_SNAPSHOT="$RUN_DIR/inputs/sdd.md"
 PO_SDD_SNAPSHOT="$RUN_DIR/inputs/po-sdd.md"
 PO_SDD_SHA256=""
-if [[ "$SDD_MODE" == "jira_attachment" ]]; then
-  IMPORT_ARGS=(
-    "$ROOT/scripts/jira_sdd.py" import
-    --issue-json "$ISSUE_JSON"
-    --issue "$ISSUE_KEY"
-    --workdir "$WORKDIR"
-    --run-dir "$RUN_DIR"
-  )
-  [[ -n "$SDD_ATTACHMENT" ]] && IMPORT_ARGS+=(--attachment "$SDD_ATTACHMENT")
+if [[ "$SDD_MODE" == "jira_attachment" || "$SDD_MODE" == "github_comment" ]]; then
+  if [[ "$SDD_MODE" == "jira_attachment" ]]; then
+    IMPORT_ARGS=(
+      "$ROOT/scripts/jira_sdd.py" import
+      --issue-json "$ISSUE_JSON"
+      --issue "$ISSUE_KEY"
+      --workdir "$WORKDIR"
+      --run-dir "$RUN_DIR"
+    )
+    [[ -n "$SDD_ATTACHMENT" ]] && IMPORT_ARGS+=(--attachment "$SDD_ATTACHMENT")
+  else
+    IMPORT_ARGS=(
+      "$ROOT/scripts/github_sdd.py" import
+      --issue-json "$ISSUE_JSON"
+      --issue "$ISSUE_KEY"
+      --workdir "$WORKDIR"
+      --run-dir "$RUN_DIR"
+    )
+    [[ -n "$SDD_COMMENT" ]] && IMPORT_ARGS+=(--comment "$SDD_COMMENT")
+  fi
   python3 "${IMPORT_ARGS[@]}"
   [[ -s "$PO_SDD_SNAPSHOT" ]] || { echo "Imported PO SDD is missing from $PO_SDD_SNAPSHOT" >&2; exit 4; }
-  PO_SDD_SHA256="$(jq -r '.attachment.sha256 // empty' "$RUN_DIR/inputs/sdd-import.json")"
+  PO_SDD_SHA256="$(jq -r '.attachment.sha256 // .comment.sha256 // empty' "$RUN_DIR/inputs/sdd-import.json")"
   [[ -n "$PO_SDD_SHA256" ]] || { echo "Could not read the PO SDD hash from $RUN_DIR/inputs/sdd-import.json" >&2; exit 4; }
   SDD_SHA256=""
 else
@@ -167,7 +195,7 @@ if [[ -z "$OBJECTIVE" ]]; then
   fi
 fi
 
-RUN_JSON="$(orca-ide orchestration run-create --objective "$OBJECTIVE" --json)"
+RUN_JSON="$("$FACTORY_ORCA_CLI" orchestration run-create --objective "$OBJECTIVE" --json)"
 printf '%s\n' "$RUN_JSON" > "$RUN_DIR/run-create-receipt.json"
 
 # Orca JSON response shape can vary by receipt/version. Preserve the full receipt,
@@ -179,6 +207,14 @@ if [[ -z "$RUN_ID" ]]; then
   exit 4
 fi
 
+AGENT_CLI_RESOLVED="${FACTORY_AGENT_CLI:-}"
+if [[ -z "$AGENT_CLI_RESOLVED" && -f "$ROOT/factory-spec/models.yaml" ]]; then
+  AGENT_CLI_RESOLVED="$(sed -n 's/^agent_cli:[[:space:]]*//p' "$ROOT/factory-spec/models.yaml" | head -1 | sed "s/[\"']//g" | tr -d '[:space:]')"
+fi
+AGENT_CLI_RESOLVED="${AGENT_CLI_RESOLVED:-opencode2}"
+RUNTIME_VERSION="$("$FACTORY_ORCA_CLI" --version 2>/dev/null | head -1 || true)"
+RUNTIME_VERSION="${RUNTIME_VERSION:-unknown}"
+
 jq -n \
   --arg issue_key "$ISSUE_KEY" \
   --arg issue_ref "$ISSUE_REF" \
@@ -188,6 +224,7 @@ jq -n \
   --arg objective "$OBJECTIVE" \
   --arg repository "$WORKDIR" \
   --arg factory_root "$ROOT" \
+  --arg scm_remote "$SCM_REMOTE" \
   --arg scm_provider "$SCM_PROVIDER" \
   --arg scm_host "$SCM_HOST" \
   --arg scm_repository "$SCM_PATH" \
@@ -204,6 +241,8 @@ jq -n \
   --arg po_sdd_snapshot "$PO_SDD_SNAPSHOT" \
   --arg po_sdd_sha256 "$PO_SDD_SHA256" \
   --arg created_at "$(date -Is)" \
+  --arg agent_cli "$AGENT_CLI_RESOLVED" \
+  --arg runtime_version "$RUNTIME_VERSION" \
   '{
     issue_key: $issue_key,
     issue_ref: $issue_ref,
@@ -213,6 +252,7 @@ jq -n \
     objective: $objective,
     repository: $repository,
     factory_root: $factory_root,
+    scm_remote: $scm_remote,
     scm_provider: $scm_provider,
     scm_host: $scm_host,
     scm_repository: $scm_repository,
@@ -225,13 +265,13 @@ jq -n \
     sdd_source: $sdd_source,
     sdd_snapshot: $sdd_snapshot,
     sdd_mode: $sdd_mode,
-    sdd_sha256: (if $sdd_mode == "jira_attachment" then null else $sdd_sha256 end),
+    sdd_sha256: (if $sdd_mode == "local" then $sdd_sha256 else null end),
     runtime: "orca",
-    runtime_version: "1.4.319",
-    agent_cli: "opencode2",
-    state: (if $sdd_mode == "jira_attachment" then "SDD_DRAFTING" else "SPEC_VALIDATION" end),
+    runtime_version: $runtime_version,
+    agent_cli: $agent_cli,
+    state: (if $sdd_mode == "local" then "SPEC_VALIDATION" else "SDD_DRAFTING" end),
     created_at: $created_at
-  } + (if $sdd_mode == "jira_attachment" then {
+  } + (if $sdd_mode != "local" then {
     sdd_approved_at: null,
     po_sdd_snapshot: $po_sdd_snapshot,
     po_sdd_sha256: $po_sdd_sha256

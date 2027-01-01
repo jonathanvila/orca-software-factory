@@ -8,8 +8,8 @@ The factory repository holds the process definition, agent instructions, contrac
 
 There is **no per-project configuration**. One global `config/factory.env` holds the factory's own service credentials and provider settings; process environment variables override file values and `FACTORY_ENV_FILE` can point to another file:
 
-- SCM provider is detected from the target working folder's `git origin` remote (`GITHUB_HOST`, `GITLAB_BASE_URL` identify the hosts) and the matching `GITHUB_TOKEN` / `GITLAB_TOKEN` is used.
-- Issue tracker is selected from the issue ID: `PROJ-123` -> Jira (global `JIRA_BASE_URL` / `JIRA_TOKEN` / optional `JIRA_EMAIL`); `42` or `#42` -> GitHub Issues in the GitHub origin repo (global `GITHUB_TOKEN`). `--tracker jira|github` overrides inference. GitLab origins have no GitHub Issues, so use a Jira issue.
+- The SCM git remote of the target working folder is selected in this order: `--remote NAME` flag, per-repo `git config factory.remote NAME`, `FACTORY_GIT_REMOTE` (comma-separated preference list), the upstream remote of the checked-out branch, `origin`, or the only remote mapping to a provider. `GITHUB_HOST` / `GITLAB_BASE_URL` identify the hosts; the matching `GITHUB_TOKEN` / `GITLAB_TOKEN` is used.
+- Issue tracker is selected from the issue ID: `PROJ-123` -> Jira (global `JIRA_BASE_URL` / `JIRA_TOKEN` / optional `JIRA_EMAIL`); `42` or `#42` -> GitHub Issues in the GitHub origin repo (global `GITHUB_TOKEN`). `--tracker jira|github` overrides inference. GitLab remotes have no GitHub Issues, so use a Jira issue.
 - Notification channel is global: `NOTIFICATION_PROVIDER=teams|google_chat|telegram` (or inferred when only one channel is configured). Telegram uses `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` and works with a personal account; optional `TELEGRAM_API_BASE_URL` overrides the Bot API root.
 - Runtime tuning (retries, backoff, timeouts, test allowlist, git author, model overrides) is documented in `config/factory.env.example`.
 
@@ -29,16 +29,16 @@ A Product Owner can create a Jira issue and attach a Markdown SDD with screensho
 
 The `sdd_author` agent drafts the full SDD in `specs/PROJ-123/spec.md`, preserving the Product Owner's business content and marking every proposed technical statement with `[AI proposal: confirm]`. The developer must amend the draft, confirm or edit every marker and remove them all before approval. Approval freezes the SDD and screenshots, attaches the approved SDD back to Jira and continues validation. The approved SDD and screenshots are committed in the implementation branch for the factory's MR/PR.
 
-An explicit `--sdd PATH` or a discovered local SDD keeps local mode: the `sdd_drafting` phase is `SKIPPED` and validation starts immediately. `JIRA_SDD_WRITEBACK` defaults to `true`; the Jira service account needs permission to add attachments and comments. Set `JIRA_SDD_WRITEBACK=false` to disable write-back.
+An explicit `--sdd PATH` or a discovered local SDD keeps local mode: the `sdd_drafting` phase is `SKIPPED` and validation starts immediately. `JIRA_SDD_WRITEBACK` defaults to `true`; the Jira service account needs permission to add attachments and comments. Set `JIRA_SDD_WRITEBACK=false` to disable write-back. For GitHub issues the PO's business SDD is a comment starting with `<!-- orca-factory:business-sdd -->` or a `<ISSUE>-SDD.md` upload (`--sdd-comment ID` overrides); approval is written back as an `<!-- orca-factory:approved-sdd sha256=... -->` comment unless `GITHUB_SDD_WRITEBACK=false`.
 
 ## One-command end-to-end flow
 
 `factory-start` is the single entry point for the complete workflow:
 
 1. loads `config/factory.env` (or `FACTORY_ENV_FILE`);
-2. resolves `origin` from the working folder and derives provider, host, repository path and run namespace (`<host>__<path-with-__>`);
-3. locates the SDD (`--sdd` override, or conventional paths via `scripts/find_sdd.py`); when none exists for a Jira issue, attachment mode is selected;
-4. fetches the issue via `scripts/fetch_issue.py`; in attachment mode, imports the Jira SDD and images with `scripts/jira_sdd.py`;
+2. selects the git remote (order above) and derives provider, host, repository path and run namespace (`<host>__<path-with-__>`); the chosen remote is recorded as `scm_remote` in `run.json` and used for the MR/PR push;
+3. locates the SDD (`--sdd` override, or conventional paths via `scripts/find_sdd.py` — numbered `NNN-*.md` files only count when their content references the issue); when none exists for a Jira issue, attachment mode is selected;
+4. fetches the issue via `scripts/fetch_issue.py`; in PO-SDD mode, imports the Jira SDD and images with `scripts/jira_sdd.py` or the GitHub business-SDD comment/upload and images with `scripts/github_sdd.py`;
 5. freezes the issue snapshots and, in local mode, the SDD snapshot/hash in `.factory/runs/<repo-id>/<issue>/inputs/`;
 6. creates an Orca Run and `run.json`, initialises `state.json` and refuses to create a duplicate Run if `run.json` already exists;
 7. launches `scripts/factory_coordinator.py` (exec'd so signals release its lock cleanly).
@@ -53,7 +53,7 @@ The coordinator drives every phase, pausing for human gates and resuming later:
 - `mr_creation` after explicit human approval, pushing the branch and creating an idempotent GitHub PR / GitLab MR via `scripts/publish_scm.py` with a full traceability description;
 - `notification` via `scripts/notify.py` with an idempotent `notification.json` receipt.
 
-For each worker phase the coordinator creates an Orca Task (`task-create --spec-file ...`), launches a worker (`worker-start --task ... --run ... --agent ... --model ... --worktree path:...`), polls `worker-show` / `task-list`, validates output contracts and evidence, and persists attempts/receipts. On restart it discovers existing Tasks/dispatches by deterministic title and adopts them instead of duplicating work.
+For each worker phase the coordinator creates an Orca Task (`task-create --spec-file ...`), launches a worker (`worker-start --task ... --run ... --agent ... [--model ...] --worktree path:...`; `--model` is omitted for agents without model selection, e.g. `FACTORY_AGENT_CLI=devin`), polls `worker-show` / `task-list`, validates output contracts and evidence, and persists attempts/receipts. On restart it discovers existing Tasks/dispatches by deterministic title and adopts them instead of duplicating work.
 
 `factory-start --no-worker` only freezes snapshots and initialises the Run/state without running the coordinator.
 
@@ -95,19 +95,26 @@ Options: `--run-dir`, `--workdir`/`--issue`, `--host`, `--port` (default 8765; `
 
 The UI shows all runs live. The "All runs" overview (the default view) lists every run under `.factory/runs` — including runs started after the dashboard — with status, current phase, last update and a "Needs you" badge for pending human gates; the header counts total/active/attention runs. Selecting a run shows its global status and progress %, the phase pipeline with per-phase status/attempts/reports (summary, findings, questions, artefact links), the active attempt with its Orca task/dispatch, Orca workers and task states, artefacts, the events timeline, and the copyable `factory-resume` commands for pending human gates (approve/reject/answer/answer-file/retry).
 
-Endpoints: `/` (UI), `/api/runs`, `/api/state?run=<id>`, `/api/artifact?run=<id>&rel=<path>`, `/api/health`.
+The "Human action required" card can also act directly: Approve / Reject-with-reason / Send-answers on gates, and a Retry button on BLOCKED/FAILED runs. Actions POST to `/api/action` and spawn `factory-resume` detached (its log is recorded under `<run>/actions/` and tailed live in the card). This is only enabled when the dashboard is bound to a loopback host and started from an Orca terminal (`ORCA_TERMINAL_HANDLE` or `ORCA_CLI_COMMAND` set); requests must carry the per-process `X-Factory-Token` injected into the served page and a matching Host/Origin. Disabled controls explain why and the copy-paste commands stay as a fallback.
+
+Endpoints: `/` (UI), `/api/runs`, `/api/state?run=<id>`, `/api/artifact?run=<id>&rel=<path>`, `/api/action` (POST), `/api/health`.
+
+The coordinator posts a step notification to the configured channel on every step status change (phase started/retried, attempt failed, phase completed, gate created/resolved, blocked/failed, review/testing loops); `FACTORY_NOTIFY_STEPS` (`all` default, comma list, or `none`) filters them.
 
 Focused tests: `python3 tests/test_factory_dashboard.py`.
 
 ## Orca CLI facts used
 
-Verified against Orca CLI 1.4.x (`orca-ide`):
+The Orca CLI is resolved in this order (`factory_resolve_orca_cli` in `scripts/factory-common.sh`, mirrored in the Python scripts): `FACTORY_ORCA_CLI`, `ORCA_CLI_COMMAND` (exported inside Orca sessions), `orca-dev` (Orca dev checkouts), then `orca-ide` on Linux — never bare `orca` outside an Orca terminal, since that is the GNOME screen reader — and `orca` on macOS/other platforms (with an `orca-ide` fallback, and an `orca` fallback on Linux when `ORCA_TERMINAL_HANDLE` is set).
+
+Verified against Orca CLI 1.4.x (`orca-ide` on Linux, `orca` on macOS):
 
 - `orchestration run-create --objective ... --json` -> `result.runId`
 - `orchestration task-create --spec-file ... --task-title ... --run ... --json` -> `result.taskId`
 - `orchestration task-list --run ... --full --json` -> `result.tasks` (worker result is a JSON string)
 - `orchestration worker-start --task ... --agent ... --model ... --worktree path:... --timeout-ms ... --json` -> `result.dispatchId`
 - `orchestration worker-show --dispatch ... --json` -> `result.state` (`succeeded` / `failed` etc.); Workers call `worker_done` automatically when finished.
+- `orchestration worker-show --dispatch ... --json --full` -> `result.projection.stage.activity` (`done` / `working` / `idle` / `unknown`): when the turn ended but `worker_done` never arrived (e.g. a terminal worker whose shell commands are denied), the coordinator completes the attempt by its outputs — after `FACTORY_WORKER_IDLE_GRACE_SECONDS` idle it validates the phase's primary output JSON, then stops the worker with `worker-stop`; after `FACTORY_WORKER_IDLE_FAIL_SECONDS` without valid outputs the attempt fails. `FACTORY_ACCEPT_OUTPUTS_WITHOUT_DONE=0` disables this fallback.
 - `orchestration gate-create --task ... --question ... [--options JSON] --json` -> `result.gateId`
 - `orchestration gate-list --run ... --json`, `orchestration gate-resolve --id ... --resolution ... --json`
 - Top-level `orca-ide worktree ps --json`, `orca-ide repo add --path ... --json`, `orca-ide worktree create ... --json`

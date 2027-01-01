@@ -90,8 +90,11 @@ def fetch_github(number, repo):
         "body": issue.get("body") or "",
         "comments": [
             {
+                "id": comment.get("id"),
+                "html_url": comment.get("html_url"),
                 "author": (comment.get("user") or {}).get("login"),
                 "created_at": comment.get("created_at"),
+                "updated_at": comment.get("updated_at"),
                 "body": comment.get("body") or "",
             }
             for comment in comments

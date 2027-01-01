@@ -7,6 +7,7 @@ source "$ROOT/scripts/factory-common.sh"
 
 WORKDIR=""
 ISSUE=""
+REMOTE=""
 TRACKER=""
 DECISION=""
 ANSWER=""
@@ -16,11 +17,13 @@ REOPEN_SDD=0
 
 usage() {
   cat <<EOF
-Usage: $0 --workdir /path/to/repo --issue ID [--tracker jira|github]
+Usage: $0 --workdir /path/to/repo --issue ID [--tracker jira|github] [--remote NAME]
           [--approve | --reject] [--answer TEXT | --answer-file PATH] [--retry] [--reopen-sdd]
 
 Resumes an existing factory run after a human gate, an interruption/restart,
-or a retryable failure. With --approve/--reject or --answer the pending Orca
+or a retryable failure. --remote picks the git remote identifying the SCM
+repository (overrides git config factory.remote and FACTORY_GIT_REMOTE).
+With --approve/--reject or --answer the pending Orca
 decision gate is resolved and the workflow continues. Without a decision, a
 gate already resolved directly in Orca can be picked up; otherwise use --retry
 to retry the current phase after fixing configuration. Use --reopen-sdd to
@@ -35,6 +38,7 @@ while (($#)); do
   case "$1" in
     --workdir|--repo) WORKDIR="${2:?missing working folder}"; shift 2 ;;
     --issue) ISSUE="${2:?missing issue}"; shift 2 ;;
+    --remote) REMOTE="${2:?missing remote name}"; shift 2 ;;
     --tracker) TRACKER="${2:?missing tracker}"; shift 2 ;;
     --approve) DECISION="approve"; shift ;;
     --reject) DECISION="reject"; shift ;;
@@ -52,9 +56,41 @@ command -v git >/dev/null || { echo "git not found" >&2; exit 127; }
 command -v python3 >/dev/null || { echo "python3 not found" >&2; exit 127; }
 
 factory_load_env
-factory_resolve_origin "$WORKDIR"
+factory_resolve_orca_cli
 WORKDIR="$(cd "$WORKDIR" && pwd)"
 factory_normalize_issue "$ISSUE" "$TRACKER"
+
+GIT_REMOTE_CFG="$(git -C "$WORKDIR" config --get factory.remote 2>/dev/null || true)"
+if [[ -n "$REMOTE" || -n "$GIT_REMOTE_CFG" || -n "${FACTORY_GIT_REMOTE:-}" ]]; then
+  factory_resolve_origin "$WORKDIR" "$REMOTE"
+else
+  # When the automatic pick has no run for this issue, the run may live under a
+  # different remote's namespace: probe every remote's run directory.
+  if factory_resolve_origin "$WORKDIR" 2>/dev/null; then
+    RUN_DIR="$ROOT/.factory/runs/$SCM_REPO_ID/$ISSUE_KEY"
+  else
+    RUN_DIR=""
+  fi
+  if [[ ! -f "${RUN_DIR}/run.json" ]]; then
+    found=0
+    found_remote=""
+    for r in $(git -C "$WORKDIR" remote 2>/dev/null); do
+      if ( factory_resolve_origin "$WORKDIR" "$r" >/dev/null 2>&1 && \
+           [[ -f "$ROOT/.factory/runs/$SCM_REPO_ID/$ISSUE_KEY/run.json" ]] ); then
+        found=$((found + 1))
+        found_remote="$r"
+      fi
+    done
+    if [[ $found -eq 1 ]]; then
+      factory_resolve_origin "$WORKDIR" "$found_remote"
+    elif [[ $found -gt 1 ]]; then
+      echo "Several git remotes have a run for issue $ISSUE_KEY; pick one with --remote NAME." >&2
+      exit 2
+    else
+      factory_resolve_origin "$WORKDIR"
+    fi
+  fi
+fi
 
 RUN_DIR="$ROOT/.factory/runs/$SCM_REPO_ID/$ISSUE_KEY"
 [[ -f "$RUN_DIR/run.json" ]] || {

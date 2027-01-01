@@ -3,7 +3,7 @@
 
 Serves a local, read-only web UI that reads factory run artifacts
 (`.factory/runs/<repo>/<issue>/`) and best-effort reads Orca orchestration
-worker/task state through the `orca-ide` CLI.
+worker/task state through the Orca CLI (`orca-ide` on Linux, `orca` on macOS).
 
 Usage examples:
   factory-dashboard --workdir ~/workspace/simple-pos --issue 1
@@ -13,9 +13,14 @@ Usage examples:
 
 import argparse
 import datetime
+import difflib
 import fcntl
+import hashlib
+import hmac
 import json
 import os
+import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -55,7 +60,7 @@ PHASE_LABELS = {
 }
 
 PHASE_HINTS = {
-    "sdd_drafting": "Imports the PO's SDD from Jira and drafts the technical sections; developer amendment and approval required.",
+    "sdd_drafting": "Imports the PO's business SDD (Jira attachment or GitHub issue comment) and drafts the technical sections; developer amendment and approval required.",
     "spec_validation": "Checks that the issue and SDD are sufficient and coherent.",
     "feasibility": "Assesses whether the change is viable in the repository.",
     "planning": "Prepares the technical plan and test commands; human approval is required.",
@@ -91,7 +96,7 @@ REPORT_BASENAMES = {
     "notification": "notification.json",
 }
 
-ARTIFACT_ROOTS = ("outputs", "approved", "inputs", "tasks", "receipts")
+ARTIFACT_ROOTS = ("outputs", "approved", "inputs", "tasks", "receipts", "actions")
 MAX_ARTIFACTS = 120
 MAX_ARTIFACT_BYTES = 512 * 1024
 MAX_EVENTS = 120
@@ -384,10 +389,31 @@ def collect_events(run_dir):
     return events
 
 
+def orca_cli_exe():
+    """Resolve the Orca CLI executable (same order as factory_resolve_orca_cli)."""
+    for candidate in (os.environ.get("FACTORY_ORCA_CLI", "").strip(),
+                      os.environ.get("ORCA_CLI_COMMAND", "").strip()):
+        if candidate:
+            return candidate if shutil.which(candidate) else None
+    if os.environ.get("ORCA_DEV_REPO_ROOT") and shutil.which("orca-dev"):
+        return "orca-dev"
+    if sys.platform.startswith("linux"):
+        if shutil.which("orca-ide"):
+            return "orca-ide"
+        if os.environ.get("ORCA_TERMINAL_HANDLE") and shutil.which("orca"):
+            return "orca"
+    else:
+        if shutil.which("orca"):
+            return "orca"
+        if shutil.which("orca-ide"):
+            return "orca-ide"
+    return None
+
+
 def _run_orca_json(args, timeout=3.0):
-    exe = os.environ.get("FACTORY_ORCA_CLI") or shutil.which("orca-ide")
+    exe = orca_cli_exe()
     if not exe:
-        return None, "orca-ide not found on PATH"
+        return None, "Orca CLI not found on PATH"
     try:
         proc = subprocess.run(
             [exe] + args,
@@ -397,19 +423,19 @@ def _run_orca_json(args, timeout=3.0):
             env=os.environ,
         )
     except subprocess.TimeoutExpired:
-        return None, "orca-ide did not respond in time"
+        return None, "Orca CLI did not respond in time"
     except OSError as exc:
-        return None, f"could not run orca-ide: {exc}"
+        return None, f"could not run Orca CLI: {exc}"
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
-        return None, detail[:400] or f"orca-ide exit {proc.returncode}"
+        return None, detail[:400] or f"Orca CLI exit {proc.returncode}"
     try:
         payload = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        return None, "Invalid JSON response from orca-ide"
+        return None, "Invalid JSON response from Orca CLI"
     if not payload.get("ok"):
         error = payload.get("error") or {}
-        return None, str(error.get("message") or error.get("code") or "orca-ide error")[:400]
+        return None, str(error.get("message") or error.get("code") or "Orca CLI error")[:400]
     return payload.get("result") or {}, None
 
 
@@ -476,6 +502,8 @@ def build_resume_commands(run, state):
     )
     if tracker:
         base += f" --tracker {shlex.quote(tracker)}"
+    if run.get("scm_remote"):
+        base += f" --remote {shlex.quote(str(run['scm_remote']))}"
     gate = state.get("pending_gate") or {}
     commands = []
     if gate:
@@ -493,7 +521,7 @@ def build_resume_commands(run, state):
     if status in ("BLOCKED", "FAILED"):
         commands.append({"label": "Retry phase", "command": f"{base} --retry"})
     implementation = (state.get("phases") or {}).get("implementation") or {}
-    if run.get("sdd_mode") == "jira_attachment" and \
+    if run.get("sdd_mode") in ("jira_attachment", "github_comment") and \
             (gate.get("phase") in {"spec_validation", "feasibility", "planning"}) and \
             not implementation.get("attempts"):
         commands.append({
@@ -843,6 +871,30 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 .cmd code { flex: 1; display: block; padding: 8px 10px; border-radius: 9px; background: var(--panel-2); border: 1px solid var(--border); overflow-x: auto; white-space: nowrap; font-size: 12px; }
 .cmd-label { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
 .cmd button { padding: 7px 10px; flex: 0 0 auto; }
+textarea.action-text {
+  font: inherit; color: var(--text); background: var(--panel-2);
+  border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px;
+  width: 100%; min-height: 70px; resize: vertical; margin-top: 10px;
+}
+button[disabled], textarea[disabled] { opacity: .55; cursor: not-allowed; }
+.action-log {
+  margin-top: 10px; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--panel-2);
+  font-family: var(--mono); font-size: 12px; max-height: 240px; overflow: auto;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.sdd-review-head { margin: 10px 0 6px; }
+.sdd-marker {
+  margin-top: 10px; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--panel);
+}
+.sdd-marker-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.sdd-marker-text {
+  margin: 8px 0 0; padding: 8px 10px; border-radius: 9px;
+  background: var(--panel-2); border: 1px solid var(--border);
+  font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.sdd-question { margin-top: 8px; }
 .error-box { border: 1px solid color-mix(in srgb, var(--fail) 45%, var(--border)); background: color-mix(in srgb, var(--fail-bg) 45%, var(--panel)); border-radius: 12px; padding: 12px 14px; margin-bottom: 14px; }
 .error-box .title { font-weight: 700; color: var(--fail); margin-bottom: 4px; }
 .error-box .reason { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -1044,6 +1096,8 @@ async function copyText(text) {
   }
 }
 
+const FACTORY_TOKEN = document.querySelector('meta[name="factory-token"]')?.content || '';
+
 async function api(path) {
   const res = await fetch(path, {
     cache: 'no-store',
@@ -1051,6 +1105,238 @@ async function api(path) {
   });
   if (!res.ok) throw new Error('HTTP ' + res.status);
   return res.json();
+}
+
+async function postAction(action, text) {
+  const res = await fetch('/api/action', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Factory-Token': FACTORY_TOKEN,
+    },
+    body: JSON.stringify({ run: app.runId, action: action, text: text || '' }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+async function submitFactoryAction(btn) {
+  const action = btn.dataset.factoryAction;
+  const srcId = btn.dataset.textSource;
+  const text = srcId ? ((document.getElementById(srcId) || {}).value || '') : '';
+  if ((action === 'reject' || action === 'answer') && !text.trim()) {
+    showBanner('A text is required for "' + action + '".');
+    return;
+  }
+  const labels = {
+    approve: 'Approve this step?',
+    reject: 'Reject with this reason?',
+    answer: 'Send this answer?',
+    retry: 'Retry the current phase?',
+  };
+  if (!window.confirm(labels[action] || ('Run action ' + action + '?'))) return;
+  btn.disabled = true;
+  try {
+    const res = await postAction(action, text);
+    app.actionLog = { rel: res.log, pid: res.pid };
+    const st = document.getElementById('action-status');
+    if (st) st.textContent = 'Submitted — coordinator started (pid ' + res.pid + ').';
+    const lg = document.getElementById('action-log');
+    if (lg) { lg.style.display = 'block'; lg.textContent = ''; }
+    pollActionLog();
+    setTimeout(() => { refresh(); }, 800);
+  } catch (e) {
+    showBanner('Action failed: ' + e.message);
+    btn.disabled = false;
+  }
+}
+
+async function pollActionLog() {
+  if (!app.actionLog) return;
+  try {
+    const res = await fetch(
+      `/api/artifact?run=${encodeURIComponent(app.runId)}&rel=${encodeURIComponent(app.actionLog.rel)}`,
+      { cache: 'no-store' });
+    if (res.ok) {
+      const el = document.getElementById('action-log');
+      if (el) {
+        el.style.display = 'block';
+        el.textContent = await res.text();
+        el.scrollTop = el.scrollHeight;
+      }
+    }
+  } catch (_) {}
+}
+
+// ---------- SDD review (sdd_drafting approval gate) ----------
+async function loadSddReview() {
+  const el = document.getElementById('sdd-review');
+  if (!el) return;
+  try {
+    const res = await fetch(`/api/sdd-review?run=${encodeURIComponent(app.runId)}`,
+      { cache: 'no-store' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      renderSddReviewError(data.error || ('HTTP ' + res.status));
+      return;
+    }
+    app.sdd = data;
+    renderSddReview();
+  } catch (e) {
+    renderSddReviewError(e.message);
+  }
+}
+
+function renderSddReviewError(message) {
+  const el = document.getElementById('sdd-review');
+  if (!el) return;
+  el.innerHTML = `
+    <div class="small" style="color:var(--fail)">${esc(message)}</div>
+    <div class="row" style="margin-top:8px"><button data-sdd-reload>Reload</button></div>`;
+  bindDynamicActions();
+}
+
+function _sddApproveState(markerCount) {
+  const btn = document.getElementById('gate-approve-btn');
+  const note = document.getElementById('gate-approve-note');
+  if (!btn) return;
+  if (markerCount > 0) {
+    btn.disabled = true;
+    if (note) note.textContent = `Confirm or edit the ${markerCount} remaining AI proposals first`;
+    return;
+  }
+  const acts = (app.data && app.data.actions) || {};
+  btn.disabled = !acts.enabled;
+  if (note) note.textContent = acts.enabled ? '' : (acts.reason || '');
+}
+
+function renderSddReview() {
+  const el = document.getElementById('sdd-review');
+  const d = app.sdd;
+  if (!el || !d) return;
+  const markers = d.markers || [];
+  const questions = d.questions || [];
+  const openQ = questions.filter(q => !String(q.answer || '').trim()).length;
+  const blockingQ = questions.filter(q =>
+    /yes/i.test(String(q.blocking || '')) && !String(q.answer || '').trim()).length;
+  let html = `
+    <div class="sdd-review-head">
+      🤖 <b>${d.marker_count}</b> AI proposal${d.marker_count === 1 ? '' : 's'} to confirm
+      · ${openQ} open question${openQ === 1 ? '' : 's'} (${blockingQ} blocking, unanswered)
+    </div>`;
+  if (blockingQ) {
+    html += `<div class="small" style="color:var(--wait);margin-top:4px">⚠ ${blockingQ} blocking question(s) still have no answer.</div>`;
+  }
+  html += markers.map(mk => `
+    <div class="sdd-marker" data-mid="${esc(mk.id)}">
+      <div class="sdd-marker-head">
+        <span class="chip">${esc(mk.section || '—')}</span>
+        <span class="small muted">line ${mk.line} · ${mk.kind === 'section' ? 'whole section' : esc(mk.kind)}</span>
+      </div>
+      <pre class="sdd-marker-text">${esc(mk.text)}</pre>
+      <div class="sdd-marker-edit" style="display:none">
+        <textarea class="action-text" style="min-height:110px"></textarea>
+        <div class="row" style="margin-top:6px">
+          <button class="primary" data-sdd-save="${esc(mk.id)}">Save</button>
+          <button data-sdd-cancel="${esc(mk.id)}">Cancel</button>
+        </div>
+      </div>
+      <div class="row sdd-marker-actions" style="margin-top:8px">
+        <button class="primary" data-sdd-confirm="${esc(mk.id)}">Confirm</button>
+        <button data-sdd-edit="${esc(mk.id)}">Edit</button>
+      </div>
+    </div>`).join('');
+  if (questions.length) {
+    html += `<h3 style="margin:14px 0 6px;font-size:13px">Open questions</h3>` +
+      questions.map(q => `
+        <div class="sdd-question">
+          <div class="small"><b>${esc(q.id)}</b> ${esc(q.question)}
+            <span class="muted">· ${esc(q.owner)} · Blocking: ${esc(q.blocking)}</span></div>
+          <textarea class="action-text" id="qa-${esc(q.id)}" placeholder="Answer"
+            style="min-height:40px">${esc(q.answer || '')}</textarea>
+        </div>`).join('') +
+      `<div class="row" style="margin-top:8px"><button data-sdd-answers>Save answers</button></div>`;
+  }
+  html += `
+    <div class="row" style="margin-top:12px">
+      <button data-sdd-confirm-all ${d.marker_count ? '' : 'disabled'}>Confirm all remaining</button>
+    </div>
+    <details style="margin-top:10px">
+      <summary class="small muted" style="cursor:pointer">View full SDD</summary>
+      <pre class="action-log" style="max-height:420px">${esc(d.content || '')}</pre>
+    </details>`;
+  el.innerHTML = html;
+  _sddApproveState(d.marker_count);
+  bindDynamicActions();
+}
+
+async function postSddEdit(payload) {
+  const res = await fetch('/api/sdd-edit', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Factory-Token': FACTORY_TOKEN,
+    },
+    body: JSON.stringify(Object.assign(
+      { run: app.runId, base_sha256: (app.sdd || {}).sha256 || '' }, payload)),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 409) {
+      renderSddReviewError(data.error || 'The SDD changed on disk since you loaded it — reload');
+      return null;
+    }
+    throw new Error(data.error || ('HTTP ' + res.status));
+  }
+  app.sdd = data;
+  renderSddReview();
+  return data;
+}
+
+async function sddButtonAction(btn) {
+  const id = btn.dataset.sddConfirm;
+  const marker = (app.sdd.markers || []).find(m => m.id === id);
+  if (!marker) return;
+  try {
+    await postSddEdit({ edits: [{ id: id, action: 'confirm' }] });
+  } catch (e) { showBanner('SDD edit failed: ' + e.message); }
+}
+
+async function sddSaveEdit(card) {
+  const id = card.dataset.mid;
+  const text = card.querySelector('.sdd-marker-edit textarea').value;
+  app.sddEditing = false;
+  try {
+    const res = await postSddEdit({ edits: [{ id: id, action: 'replace', text: text }] });
+    if (res === null) app.sddEditing = true; // stale file shown; keep editing state off
+  } catch (e) {
+    app.sddEditing = true;
+    showBanner('SDD edit failed: ' + e.message);
+  }
+}
+
+async function sddConfirmAll() {
+  const n = (app.sdd || {}).marker_count || 0;
+  if (!n) return;
+  if (!window.confirm(
+      `This accepts every AI proposal as written (${n} remaining). Continue?`)) return;
+  try {
+    await postSddEdit({ confirm_all: true });
+  } catch (e) { showBanner('SDD edit failed: ' + e.message); }
+}
+
+async function sddSaveAnswers() {
+  const answers = ((app.sdd || {}).questions || [])
+    .map(q => {
+      const ta = document.getElementById('qa-' + q.id);
+      return { id: q.id, answer: ta ? ta.value : '' };
+    })
+    .filter(a => a.answer.trim());
+  if (!answers.length) { showBanner('No answers to save.'); return; }
+  try {
+    await postSddEdit({ answers: answers });
+  } catch (e) { showBanner('Saving answers failed: ' + e.message); }
 }
 
 function showBanner(text) {
@@ -1169,7 +1455,18 @@ async function refresh() {
     live.classList.remove('stale');
     document.getElementById('live-text').textContent = 'Live · ' + new Date().toLocaleTimeString('en-GB');
     showBanner('');
+    if (app.actionLog && !data.pending_gate && !['BLOCKED', 'FAILED'].includes(data.status)) {
+      await pollActionLog();
+      app.actionLog = null;
+    }
+    if (app.sddEditing) return;
     render(data);
+    const gate = data.pending_gate;
+    if (gate && gate.phase === 'sdd_drafting' && gate.kind === 'approval') {
+      loadSddReview();
+    } else {
+      app.sdd = null;
+    }
   } catch (e) {
     const live = document.getElementById('live-indicator');
     live.classList.add('stale');
@@ -1198,8 +1495,8 @@ function renderHero(d) {
       ? '<span class="chip"><b>Coordinator</b> inactive</span>'
       : '';
   const phase = d.current_phase_label || d.current_phase || '—';
-  const jiraSddChip = r.sdd_mode === 'jira_attachment' && writeback.status
-    ? `<span class="chip"><b>Jira SDD</b> ${esc(writeback.status)}</span>`
+  const sddChip = (r.sdd_mode === 'jira_attachment' || r.sdd_mode === 'github_comment') && writeback.status
+    ? `<span class="chip"><b>${r.sdd_mode === 'jira_attachment' ? 'Jira SDD' : 'GitHub SDD'}</b> ${esc(writeback.status)}</span>`
     : '';
   return `
   <section class="hero">
@@ -1213,7 +1510,7 @@ function renderHero(d) {
           <span class="chip"><b>Base branch</b> ${esc(r.base_branch || '—')}</span>
           <span class="chip"><b>Notification</b> ${esc(r.notification_provider || '—')}</span>
           <span class="chip"><b>Orca Run</b> ${esc(r.run_id || '—')}</span>
-          ${jiraSddChip}
+          ${sddChip}
           ${coords}
         </div>
       </div>
@@ -1271,33 +1568,77 @@ function renderPhase(phase, currentPhase) {
     </li>`;
 }
 
+function gateCommandsDetails(d) {
+  const commands = (d.commands || []);
+  if (!commands.length) return '';
+  return `
+    <details style="margin-top:12px">
+      <summary class="small muted" style="cursor:pointer">Copy-paste commands</summary>
+      ${commands.map(c => `
+        <div class="cmd-label">${esc(c.label)}</div>
+        <div class="cmd"><code>${esc(c.command)}</code><button data-copy="${esc(c.command)}">Copy</button></div>
+      `).join('')}
+    </details>`;
+}
+
+function actionArea(d) {
+  const actions = d.actions || {};
+  const note = actions.enabled ? '' :
+    `<div class="small muted" style="margin-top:8px">${esc(actions.reason || 'Actions are disabled on this dashboard.')}</div>`;
+  return `
+    ${note}
+    <div id="action-status" class="small" style="margin-top:10px"></div>
+    <pre id="action-log" class="action-log" style="display:none"></pre>`;
+}
+
 function renderGate(d) {
   const gate = d.pending_gate;
+  const canAct = !!(d.actions && d.actions.enabled);
   if (gate) {
-    const commands = (d.commands || []).map(c => `
-      <div class="cmd-label">${esc(c.label)}</div>
-      <div class="cmd"><code>${esc(c.command)}</code><button data-copy="${esc(c.command)}">Copy</button></div>
-    `).join('');
+    const dis = canAct ? '' : 'disabled';
+    const sddGate = gate.phase === 'sdd_drafting' && gate.kind === 'approval';
+    let controls = '';
+    if (gate.kind === 'approval') {
+      controls = `
+        <div class="row" style="margin-top:12px">
+          <button class="primary" data-factory-action="approve" id="gate-approve-btn" ${dis}>Approve</button>
+          <span id="gate-approve-note" class="small muted" style="align-self:center"></span>
+        </div>
+        <textarea id="gate-action-text" class="action-text" placeholder="Reason for rejection" ${dis}></textarea>
+        <div class="row" style="margin-top:8px">
+          <button data-factory-action="reject" data-text-source="gate-action-text" ${dis}>Reject with reason</button>
+        </div>`;
+    } else {
+      controls = `
+        <textarea id="gate-action-text" class="action-text" placeholder="Your answers" ${dis}></textarea>
+        <div class="row" style="margin-top:8px">
+          <button class="primary" data-factory-action="answer" data-text-source="gate-action-text" ${dis}>Send answers</button>
+        </div>`;
+    }
     return `
       <section class="card gate-card">
         <h2>⏸ Human action required <span class="count">${esc(gate.phase || '')} · ${esc(gate.kind || '')}</span></h2>
         <div class="gate-question">${esc(gate.question || 'The run is waiting for a human decision.')}</div>
         ${gate.id ? `<div class="small muted">Orca gate: <span class="mono">${esc(gate.id)}</span></div>` : ''}
-        ${commands}
+        ${sddGate ? '<div id="sdd-review"><div class="small muted">Loading SDD review…</div></div>' : ''}
+        ${controls}
+        ${actionArea(d)}
+        ${gateCommandsDetails(d)}
       </section>`;
   }
   const status = d.status;
   if (status === 'BLOCKED' || status === 'FAILED') {
     const err = d.last_error || {};
-    const commands = (d.commands || []).map(c => `
-      <div class="cmd-label">${esc(c.label)}</div>
-      <div class="cmd"><code>${esc(c.command)}</code><button data-copy="${esc(c.command)}">Copy</button></div>
-    `).join('');
+    const dis = canAct ? '' : 'disabled';
     return `
       <section class="error-box">
         <div class="title">${status === 'BLOCKED' ? 'Run blocked' : 'Run failed'}${err.phase ? ' in ' + esc(err.phase) : ''}</div>
         <div class="reason">${esc(err.reason || 'No details available')}</div>
-        <div class="row" style="margin-top:10px">${commands}</div>
+        <div class="row" style="margin-top:10px">
+          <button class="primary" data-factory-action="retry" ${dis}>Retry phase</button>
+        </div>
+        ${actionArea(d)}
+        ${gateCommandsDetails(d)}
       </section>`;
   }
   if (status === 'COMPLETED') {
@@ -1483,6 +1824,61 @@ function bindDynamicActions() {
       if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); }
     });
   });
+  document.querySelectorAll('[data-factory-action]').forEach(btn => {
+    if (btn.dataset.bound) return;
+    btn.dataset.bound = '1';
+    btn.addEventListener('click', () => submitFactoryAction(btn));
+  });
+  document.querySelectorAll('[data-sdd-confirm]').forEach(btn => {
+    if (btn.dataset.bound) return;
+    btn.dataset.bound = '1';
+    btn.addEventListener('click', () => sddButtonAction(btn));
+  });
+  document.querySelectorAll('[data-sdd-edit]').forEach(btn => {
+    if (btn.dataset.bound) return;
+    btn.dataset.bound = '1';
+    btn.addEventListener('click', () => {
+      const card = btn.closest('.sdd-marker');
+      if (!card) return;
+      const mk = (app.sdd.markers || []).find(m => m.id === card.dataset.mid);
+      const box = card.querySelector('.sdd-marker-edit');
+      box.style.display = 'block';
+      box.querySelector('textarea').value = mk ? mk.text : '';
+      card.querySelector('.sdd-marker-actions').style.display = 'none';
+      app.sddEditing = true;
+    });
+  });
+  document.querySelectorAll('[data-sdd-save]').forEach(btn => {
+    if (btn.dataset.bound) return;
+    btn.dataset.bound = '1';
+    btn.addEventListener('click', () => {
+      const card = btn.closest('.sdd-marker');
+      if (card) sddSaveEdit(card);
+    });
+  });
+  document.querySelectorAll('[data-sdd-cancel]').forEach(btn => {
+    if (btn.dataset.bound) return;
+    btn.dataset.bound = '1';
+    btn.addEventListener('click', () => {
+      app.sddEditing = false;
+      renderSddReview();
+    });
+  });
+  document.querySelectorAll('[data-sdd-answers]').forEach(btn => {
+    if (btn.dataset.bound) return;
+    btn.dataset.bound = '1';
+    btn.addEventListener('click', () => sddSaveAnswers());
+  });
+  document.querySelectorAll('[data-sdd-confirm-all]').forEach(btn => {
+    if (btn.dataset.bound) return;
+    btn.dataset.bound = '1';
+    btn.addEventListener('click', () => sddConfirmAll());
+  });
+  document.querySelectorAll('[data-sdd-reload]').forEach(btn => {
+    if (btn.dataset.bound) return;
+    btn.dataset.bound = '1';
+    btn.addEventListener('click', () => loadSddReview());
+  });
 }
 
 async function openArtifact(relPath) {
@@ -1549,6 +1945,7 @@ async function tick() {
     }
   }
   await refresh();
+  await pollActionLog();
 }
 
 async function boot() {
@@ -1577,9 +1974,9 @@ boot();
 
 
 def open_in_orca(url):
-    exe = os.environ.get("FACTORY_ORCA_CLI") or shutil.which("orca-ide")
+    exe = orca_cli_exe()
     if not exe:
-        print("orca-ide is unavailable; open the URL in your browser.", flush=True)
+        print("Orca CLI is unavailable; open the URL in your browser.", flush=True)
         return
     try:
         open_proc = subprocess.run(
@@ -1611,7 +2008,358 @@ def _existing_dashboard_url(host, port):
     return f"http://{host}:{port}"
 
 
+LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+MAX_ACTION_BODY_BYTES = 64 * 1024
+
+
+def actions_capability(loopback=True):
+    if not loopback:
+        return {"enabled": False, "reason": "Actions disabled on non-loopback bind."}
+    if not (os.environ.get("ORCA_TERMINAL_HANDLE") or os.environ.get("ORCA_CLI_COMMAND")):
+        return {
+            "enabled": False,
+            "reason": "Start the dashboard from an Orca terminal to act from here "
+                      "(ORCA_TERMINAL_HANDLE is not set).",
+        }
+    return {"enabled": True, "reason": ""}
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+    return True
+
+
+def _running_action(run_dir):
+    actions_dir = Path(run_dir) / "actions"
+    if not actions_dir.is_dir():
+        return None
+    for meta_path in sorted(actions_dir.glob("*.json")):
+        meta = read_json(meta_path)
+        if isinstance(meta, dict) and meta.get("pid") and _pid_alive(meta["pid"]):
+            return meta
+    return None
+
+
+def build_action_argv(run, action, text_file=None):
+    argv = [
+        str(FACTORY_ROOT / "adapters" / "orca" / "bin" / "factory-resume"),
+        "--workdir", str(run.get("repository") or ""),
+        "--issue", str(run.get("issue_ref") or run.get("issue_key") or ""),
+    ]
+    if run.get("issue_tracker"):
+        argv += ["--tracker", str(run["issue_tracker"])]
+    if run.get("scm_remote"):
+        argv += ["--remote", str(run["scm_remote"])]
+    if action == "approve":
+        argv.append("--approve")
+    elif action == "reject":
+        argv += ["--reject", "--answer-file", str(text_file)]
+    elif action == "answer":
+        argv += ["--answer-file", str(text_file)]
+    elif action == "retry":
+        argv.append("--retry")
+    return argv
+
+
+def validate_action(state, action, text):
+    """Return an error string when the action does not match the run state."""
+    gate = state.get("pending_gate") if isinstance(state.get("pending_gate"), dict) else {}
+    status = str(state.get("status") or "")
+    if gate:
+        kind = str(gate.get("kind") or "")
+        if kind == "approval":
+            if action == "approve":
+                return None
+            if action == "reject":
+                return None if text.strip() else "a reject reason is required"
+            return f"the pending gate is an approval gate; use approve or reject"
+        if action == "answer":
+            return None if text.strip() else "an answer text is required"
+        if action == "reject":
+            offered = any(
+                "reject" in str(opt).lower() for opt in (gate.get("options") or [])
+            )
+            if offered:
+                return None if text.strip() else "a reject reason is required"
+            return "the pending questions gate does not offer reject"
+        return "the pending gate needs an answer; use answer"
+    if action == "retry":
+        if status in ("BLOCKED", "FAILED"):
+            return None
+        return f"the run is {status or 'IN_PROGRESS'}, not BLOCKED or FAILED"
+    return f"no human gate is pending; '{action}' does not apply now"
+
+
+SDD_MARKER = "[AI proposal: confirm]"  # must match factory_coordinator's literal
+_HEADING_RE = re.compile(r"^#{1,6}\s")
+_BULLET_RE = re.compile(r"^\s*(?:[-*+] |\d+\.\s)")
+# a line that is ONLY the marker (optionally wrapped in _ / * emphasis)
+_SECTION_MARKER_RE = re.compile(r"^[_*\s]*" + re.escape(SDD_MARKER) + r"[_*\s]*$")
+
+
+def _heading_level(line):
+    return len(line) - len(line.lstrip("#"))
+
+
+class SddEditError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _sdd_source_path(run):
+    """The SDD under review: the same run.json sdd_source the coordinator's
+    _validate_sdd_source_for_approval reads."""
+    return Path(str(run.get("sdd_source") or ""))
+
+
+def _resolve_sdd_source(run):
+    """Resolve the SDD path and reject symlink/parent escapes: it must be a
+    regular file inside the run's repository workdir."""
+    source = _sdd_source_path(run)
+    workdir = Path(str(run.get("repository") or "")).resolve()
+    resolved = source.resolve()
+    try:
+        resolved.relative_to(workdir)
+    except ValueError:
+        raise SddEditError(403, f"SDD path is outside the repository workdir: {resolved}")
+    if not resolved.is_file():
+        raise SddEditError(409, f"SDD file not found: {resolved}")
+    return resolved
+
+
+def _require_sdd_gate(state):
+    gate = state.get("pending_gate") if isinstance(state.get("pending_gate"), dict) else {}
+    if not (gate.get("phase") == "sdd_drafting" and gate.get("kind") == "approval"):
+        raise SddEditError(409, "the pending gate is not the SDD approval gate")
+    return gate
+
+
+def parse_sdd_markers(text):
+    """Return [{id, line, end, section, kind, text, context_before, context_after}]."""
+    lines = text.split("\n")
+    sections = []
+    for idx, line in enumerate(lines):
+        if _HEADING_RE.match(line):
+            sections.append((idx, line.lstrip("#").strip(), _heading_level(line)))
+    markers = []
+    for idx, line in enumerate(lines):
+        if SDD_MARKER not in line:
+            continue
+        section = ""
+        level = 1
+        for sidx, title, lvl in sections:
+            if sidx < idx:
+                section = title
+                level = lvl
+            else:
+                break
+        marker_line = line
+        if _SECTION_MARKER_RE.match(line):
+            kind = "section"
+            start = idx + 1
+            if start < len(lines) and not lines[start].strip():
+                start += 1  # skip a single blank line right after the marker
+            j = start
+            while j < len(lines):
+                l = lines[j]
+                if SDD_MARKER in l:
+                    break  # a nested marker keeps its own card
+                if _HEADING_RE.match(l) and _heading_level(l) <= level:
+                    break  # a same-or-higher-level heading ends the section
+                j += 1
+            end = j - 1
+            while end >= start and not lines[end].strip():
+                end -= 1  # trailing blanks stay outside the covered content
+            span = "\n".join(lines[start:end + 1]) if end >= start else ""
+        else:
+            cleaned = line.replace(SDD_MARKER, "", 1).rstrip()
+            kind = "line"
+            end = idx
+            if cleaned.endswith(":") and idx + 1 < len(lines) and _BULLET_RE.match(lines[idx + 1]):
+                kind = "block"
+                j = idx + 1
+                while j < len(lines) and lines[j].strip() and not _HEADING_RE.match(lines[j]):
+                    j += 1
+                end = j - 1
+            span = "\n".join(lines[idx:end + 1])
+        digest = hashlib.sha1(
+            (marker_line + "\n" + span).encode("utf-8")).hexdigest()[:8]
+        markers.append({
+            "id": f"m{idx + 1}-{digest}",
+            "line": idx + 1,
+            "end": end + 1,
+            "section": section,
+            "kind": kind,
+            "text": span,
+            "marker_line": marker_line,
+            "context_before": "\n".join(lines[max(0, idx - 3):idx]),
+            "context_after": "\n".join(lines[end + 1:end + 4]),
+        })
+    return markers
+
+
+def parse_open_questions(text):
+    """Parse the `| ID | Question | Owner | Blocking? | Answer |` table under the
+    Open questions heading -> [{id, question, owner, blocking, answer, line}]."""
+    lines = text.split("\n")
+    start = None
+    for idx, line in enumerate(lines):
+        if _HEADING_RE.match(line) and "open questions" in line.lower():
+            start = idx
+            break
+    if start is None:
+        return []
+    header = None
+    for idx in range(start + 1, len(lines)):
+        line = lines[idx]
+        if _HEADING_RE.match(line):
+            break
+        if line.lstrip().startswith("|") and "answer" in line.lower():
+            header = idx
+            break
+    if header is None:
+        return []
+    questions = []
+    for idx in range(header + 2, len(lines)):
+        line = lines[idx]
+        if not line.lstrip().startswith("|"):
+            break
+        cells = [c.strip() for c in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+        if len(cells) < 5:
+            cells += [""] * (5 - len(cells))
+        if not cells[0]:
+            continue
+        questions.append({
+            "id": cells[0],
+            "question": cells[1],
+            "owner": cells[2],
+            "blocking": cells[3],
+            "answer": cells[4],
+            "line": idx + 1,
+        })
+    return questions
+
+
+def sdd_review_payload(run, state):
+    _require_sdd_gate(state)
+    source = _resolve_sdd_source(run)
+    data = source.read_bytes()
+    text = data.decode("utf-8")
+    markers = parse_sdd_markers(text)
+    for mk in markers:
+        mk.pop("end", None)
+    return {
+        "path": str(source),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "marker_count": len(markers),
+        "markers": markers,
+        "questions": parse_open_questions(text),
+        "content": text,
+    }
+
+
+def _remove_marker_from_line(line):
+    idx = line.find(SDD_MARKER)
+    if idx == -1:
+        return line
+    end = idx + len(SDD_MARKER)
+    if idx > 0 and line[idx - 1] == " ":
+        return line[:idx - 1] + line[end:]
+    if end < len(line) and line[end] == " ":
+        return line[:idx] + line[end + 1:]
+    return line[:idx] + line[end:]
+
+
+def _set_answer_cell(line, answer):
+    safe = re.sub(r"\r\n|\r|\n", "<br>", answer.strip()).replace("|", "\\|")
+    cells = [c.strip() for c in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+    if len(cells) < 5:
+        cells += [""] * (5 - len(cells))
+    cells[4] = safe
+    return "| " + " | ".join(cells) + " |"
+
+
+def apply_sdd_edit(source, base_sha256, edits, answers, confirm_all):
+    data = source.read_bytes()
+    current_sha = hashlib.sha256(data).hexdigest()
+    if current_sha != base_sha256:
+        raise SddEditError(
+            409, "The SDD changed on disk since you loaded it — reload")
+    newline = "\r\n" if b"\r\n" in data else "\n"
+    text = data.decode("utf-8")
+    lines = text.split(newline)
+    markers = parse_sdd_markers(text)
+    questions = parse_open_questions(text)
+    ops = []
+    if confirm_all:
+        ops.extend(("confirm", mk, None) for mk in markers)
+    for edit in edits or []:
+        mk = next((m for m in markers if m["id"] == edit.get("id")), None)
+        if mk is None:
+            raise SddEditError(
+                409, f"unknown marker id {edit.get('id')!r} — reload the review")
+        action = edit.get("action")
+        if action == "confirm":
+            ops.append(("confirm", mk, None))
+        elif action == "replace":
+            new_text = str(edit.get("text") or "")
+            if SDD_MARKER in new_text:
+                raise SddEditError(
+                    400, "replacement text must not contain the AI-proposal marker")
+            ops.append(("replace", mk, new_text))
+        else:
+            raise SddEditError(400, f"unknown edit action {action!r}")
+    for ans in answers or []:
+        q = next((x for x in questions if x["id"] == ans.get("id")), None)
+        if q is None:
+            raise SddEditError(
+                409, f"unknown question id {ans.get('id')!r} — reload the review")
+        ops.append(("answer", q, str(ans.get("answer") or "")))
+    def tidy_under_heading(i):
+        # after a section edit, keep exactly one blank line between a heading
+        # and the content that follows it
+        if i > 0 and _HEADING_RE.match(lines[i - 1]):
+            while i + 1 < len(lines) and not lines[i].strip() and not lines[i + 1].strip():
+                del lines[i]
+            if i < len(lines) and lines[i].strip():
+                lines.insert(i, "")
+
+    for kind, item, payload in sorted(ops, key=lambda op: op[1]["line"], reverse=True):
+        idx = item["line"] - 1
+        if kind == "confirm":
+            if item["kind"] == "section":
+                del lines[idx]
+                tidy_under_heading(idx)
+            else:
+                lines[idx] = _remove_marker_from_line(lines[idx])
+        elif kind == "replace":
+            lines[idx:item["end"]] = payload.split("\n") if payload else [""]
+            if item["kind"] == "section":
+                tidy_under_heading(idx)
+        elif kind == "answer":
+            lines[idx] = _set_answer_cell(lines[idx], payload)
+    new_text = newline.join(lines)
+    diff = "\n".join(difflib.unified_diff(
+        text.splitlines(), new_text.splitlines(),
+        fromfile=str(source), tofile=str(source), lineterm=""))
+    tmp = source.with_name(source.name + ".tmp-dash")
+    tmp.write_text(new_text, encoding="utf-8", newline="")
+    os.replace(tmp, source)
+    return new_text, diff, hashlib.sha256(new_text.encode("utf-8")).hexdigest()
+
+
 def serve(args):
+    action_token = secrets.token_urlsafe(32)
+    loopback = str(args.host) in LOOPBACK_HOSTS
     explicit_entry = None
     if args.run_dir or args.workdir or args.issue:
         _, explicit_entry = resolve_run_from_args(
@@ -1653,7 +2401,12 @@ def serve(args):
             query = urllib.parse.parse_qs(parsed.query)
             try:
                 if path in ("/", "/index.html"):
-                    self._send(200, "text/html; charset=utf-8", INDEX_HTML)
+                    html = INDEX_HTML.replace(
+                        "</head>",
+                        f'<meta name="factory-token" content="{action_token}">\n</head>',
+                        1,
+                    )
+                    self._send(200, "text/html; charset=utf-8", html)
                     return
                 if path == "/api/health":
                     self._send_json(200, {
@@ -1677,7 +2430,25 @@ def serve(args):
                     if not entry:
                         self._send_json(404, {"error": "run not found"})
                         return
-                    self._send_json(200, collect_run_payload(entry))
+                    payload = collect_run_payload(entry)
+                    payload["actions"] = actions_capability(loopback)
+                    self._send_json(200, payload)
+                    return
+                if path == "/api/sdd-review":
+                    _runs, runs_map = current_runs()
+                    run_id = (query.get("run") or [default_id])[0]
+                    entry = runs_map.get(run_id)
+                    if not entry:
+                        self._send_json(404, {"error": "run not found"})
+                        return
+                    run_dir = Path(entry["run_dir"])
+                    run = entry.get("run") if isinstance(entry.get("run"), dict) \
+                        else read_json(run_dir / "run.json", {}) or {}
+                    state = read_json(run_dir / "state.json", {}) or {}
+                    try:
+                        self._send_json(200, sdd_review_payload(run, state))
+                    except SddEditError as exc:
+                        self._send_json(exc.code, {"error": exc.message})
                     return
                 if path == "/api/artifact":
                     _runs, runs_map = current_runs()
@@ -1716,6 +2487,196 @@ def serve(args):
             except Exception as exc:  # keep the dashboard alive on unexpected data
                 self._send_json(500, {"error": str(exc)[:400]})
 
+        def _request_host_ok(self):
+            port = self.server.server_address[1]
+            for header in ("Host", "Origin"):
+                raw = self.headers.get(header)
+                if not raw:
+                    if header == "Host":
+                        return False
+                    continue
+                netloc = urllib.parse.urlsplit(raw if "://" in raw else f"//{raw}").netloc
+                host = netloc.rsplit(":", 1)[0].strip("[]") if ":" in netloc else netloc.strip("[]")
+                if not netloc.endswith(f":{port}") and ":" in netloc:
+                    return False
+                if host not in LOOPBACK_HOSTS and host != host_for_url:
+                    return False
+            return True
+
+        def do_POST(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path == "/api/sdd-edit":
+                self._handle_sdd_edit()
+                return
+            if parsed.path != "/api/action":
+                self._send_json(404, {"error": "not found"})
+                return
+            try:
+                cap = actions_capability(loopback)
+                if not cap["enabled"]:
+                    self._send_json(403, {"error": cap["reason"]})
+                    return
+                if not hmac.compare_digest(self.headers.get("X-Factory-Token") or "", action_token):
+                    self._send_json(403, {"error": "missing or invalid action token"})
+                    return
+                if not self._request_host_ok():
+                    self._send_json(403, {"error": "Host/Origin does not match this dashboard"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = 0
+                if length > MAX_ACTION_BODY_BYTES:
+                    self._send_json(413, {"error": "request body too large"})
+                    return
+                body = self.rfile.read(length) if length else b""
+                try:
+                    payload = json.loads(body.decode("utf-8")) if body else {}
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._send_json(400, {"error": "invalid JSON body"})
+                    return
+                if not isinstance(payload, dict):
+                    self._send_json(400, {"error": "invalid JSON body"})
+                    return
+                run_id = str(payload.get("run") or "")
+                action = str(payload.get("action") or "").strip()
+                text = str(payload.get("text") or "")
+                if action not in ("approve", "reject", "answer", "retry"):
+                    self._send_json(400, {"error": f"unknown action {action!r}"})
+                    return
+                _runs, runs_map = current_runs()
+                entry = runs_map.get(run_id)
+                if not entry:
+                    self._send_json(404, {"error": "run not found"})
+                    return
+                run_dir = Path(entry["run_dir"])
+                run = entry.get("run") if isinstance(entry.get("run"), dict) \
+                    else read_json(run_dir / "run.json", {}) or {}
+                state = read_json(run_dir / "state.json", {}) or {}
+                problem = validate_action(state, action, text)
+                if problem:
+                    self._send_json(409, {"error": problem})
+                    return
+                running = _running_action(run_dir)
+                if running:
+                    self._send_json(409, {
+                        "error": f"an action is already running for this run (pid {running.get('pid')})"
+                    })
+                    return
+                actions_dir = run_dir / "actions"
+                actions_dir.mkdir(parents=True, exist_ok=True)
+                stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+                base_name = f"{stamp}-{action}"
+                text_rel = f"actions/{base_name}.txt"
+                log_rel = f"actions/{base_name}.log"
+                text_path = run_dir / text_rel
+                log_path = run_dir / log_rel
+                text_path.write_text(text, encoding="utf-8")
+                argv = build_action_argv(run, action, text_path)
+                log_handle = open(log_path, "ab")
+                try:
+                    proc = subprocess.Popen(
+                        argv,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_handle,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                        cwd=str(FACTORY_ROOT),
+                    )
+                finally:
+                    log_handle.close()
+                meta = {
+                    "action": action,
+                    "at": utc_now_iso(),
+                    "pid": proc.pid,
+                    "log": log_rel,
+                    "text_file": text_rel,
+                    "argv": argv[1:],
+                }
+                (run_dir / "actions" / f"{base_name}.json").write_text(
+                    json.dumps(meta, indent=2) + "\n", encoding="utf-8"
+                )
+                self._send_json(200, {"ok": True, "pid": proc.pid, "log": log_rel})
+            except BrokenPipeError:
+                pass
+            except Exception as exc:  # keep the dashboard alive on unexpected data
+                self._send_json(500, {"error": str(exc)[:400]})
+
+        def _handle_sdd_edit(self):
+            try:
+                if not loopback:
+                    self._send_json(403, {"error": "SDD editing disabled on non-loopback bind"})
+                    return
+                if not hmac.compare_digest(
+                        self.headers.get("X-Factory-Token") or "", action_token):
+                    self._send_json(403, {"error": "missing or invalid action token"})
+                    return
+                if not self._request_host_ok():
+                    self._send_json(403, {"error": "Host/Origin does not match this dashboard"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = 0
+                if length > MAX_ACTION_BODY_BYTES:
+                    self._send_json(413, {"error": "request body too large"})
+                    return
+                body = self.rfile.read(length) if length else b""
+                try:
+                    payload = json.loads(body.decode("utf-8")) if body else {}
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._send_json(400, {"error": "invalid JSON body"})
+                    return
+                if not isinstance(payload, dict):
+                    self._send_json(400, {"error": "invalid JSON body"})
+                    return
+                run_id = str(payload.get("run") or "")
+                _runs, runs_map = current_runs()
+                entry = runs_map.get(run_id)
+                if not entry:
+                    self._send_json(404, {"error": "run not found"})
+                    return
+                run_dir = Path(entry["run_dir"])
+                run = entry.get("run") if isinstance(entry.get("run"), dict) \
+                    else read_json(run_dir / "run.json", {}) or {}
+                state = read_json(run_dir / "state.json", {}) or {}
+                try:
+                    _require_sdd_gate(state)
+                    source = _resolve_sdd_source(run)
+                    edits = payload.get("edits") or []
+                    answers = payload.get("answers") or []
+                    confirm_all = bool(payload.get("confirm_all"))
+                    if not (edits or answers or confirm_all):
+                        raise SddEditError(400, "nothing to apply")
+                    new_text, diff, new_sha = apply_sdd_edit(
+                        source, str(payload.get("base_sha256") or ""),
+                        edits, answers, confirm_all)
+                except SddEditError as exc:
+                    self._send_json(exc.code, {"error": exc.message})
+                    return
+                actions_dir = run_dir / "actions"
+                actions_dir.mkdir(parents=True, exist_ok=True)
+                stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+                audit = {
+                    "at": utc_now_iso(),
+                    "base_sha256": str(payload.get("base_sha256") or ""),
+                    "new_sha256": new_sha,
+                    "confirm_all": confirm_all,
+                    "edits": edits,
+                    "answers": answers,
+                    "diff": diff,
+                }
+                (actions_dir / f"{stamp}-sdd-edit.json").write_text(
+                    json.dumps(audit, indent=2) + "\n", encoding="utf-8")
+                try:
+                    self._send_json(200, sdd_review_payload(run, state))
+                except SddEditError as exc:
+                    self._send_json(exc.code, {"error": exc.message})
+            except BrokenPipeError:
+                pass
+            except Exception as exc:  # keep the dashboard alive on unexpected data
+                self._send_json(500, {"error": str(exc)[:400]})
+
     bind_host = args.host
     port = args.port
     host_for_url = "127.0.0.1" if bind_host in ("0.0.0.0", "::") else bind_host
@@ -1733,7 +2694,9 @@ def serve(args):
         existing = _existing_dashboard_url(host_for_url, port)
         if existing:
             url = page_url(existing)
-            print(f"Dashboard already running: {url}", flush=True)
+            cap = actions_capability(loopback)
+            note = "actions enabled" if cap["enabled"] else f"actions disabled ({cap['reason']})"
+            print(f"Dashboard already running: {url} — that instance: {note}", flush=True)
             if should_open:
                 open_in_orca(url)
             return 0

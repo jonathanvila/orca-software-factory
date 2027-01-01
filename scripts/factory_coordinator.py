@@ -24,11 +24,13 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import publish_scm  # noqa: E402
+import github_sdd  # noqa: E402
 import jira_sdd  # noqa: E402
 
 PHASE_ORDER = [
@@ -67,6 +69,17 @@ PHASE_TIMEOUT_MINUTES = {
 TERMINAL_WORKER_STATES = {
     "succeeded", "failed", "cancelled", "canceled", "stopped", "abandoned",
     "timed_out", "timeout", "completed", "lost",
+}
+
+# The first JSON each phase validator reads; used by the "completion by
+# outputs" fallback for workers that cannot send worker_done.
+PHASE_PRIMARY_OUTPUT = {
+    "sdd_drafting": "drafting.json",
+    "spec_validation": "validation_report.json",
+    "feasibility": "feasibility.json",
+    "planning": "plan.json",
+    "implementation": "changed-files.json",
+    "independent_review": "review.json",
 }
 
 DEFAULT_TEST_ALLOWLIST = [
@@ -252,10 +265,76 @@ def model_for_role(factory_root, role):
     return os.environ.get(env_key) or roles.get(role) or ""
 
 
+# Orca agents that accept a per-launch `--model` selector. Agents not listed
+# (e.g. devin, zcode, kiro) run with the model from their own configuration.
+PO_SDD_MODES = {"jira_attachment", "github_comment"}
+
+
+AGENTS_WITH_MODEL_SELECTION = {
+    "claude", "codex", "copilot", "cursor", "antigravity", "grok", "muse",
+    "omp", "opencode", "opencode2", "pi", "dsh",
+}
+
+
+def agent_supports_model(agent):
+    mode = os.environ.get("FACTORY_AGENT_MODEL_SELECTION", "auto").strip().lower()
+    if mode == "always":
+        return True
+    if mode == "never":
+        return False
+    return (agent or "").strip().lower() in AGENTS_WITH_MODEL_SELECTION
+
+
+def effective_model_for_role(factory_root, role):
+    """Resolve (agent, model, passes_flag) for a role.
+
+    When the agent does not accept --model the recorded model is
+    "<agent>/default" and passes_flag is False so worker-start launches with
+    the agent's own configured model.
+    """
+    _, default_agent = parse_models(factory_root)
+    agent = os.environ.get("FACTORY_AGENT_CLI", "").strip() or default_agent
+    if not agent_supports_model(agent):
+        return agent, f"{agent}/default", False
+    model = model_for_role(factory_root, role)
+    return agent, model, bool(model)
+
+
 def provider_for_model(model):
     if "/" in model:
         return model.split("/", 1)[0]
     return "unknown"
+
+
+def orca_cli():
+    """Resolve the Orca CLI executable (mirrors factory_resolve_orca_cli)."""
+    for candidate in (os.environ.get("FACTORY_ORCA_CLI", "").strip(),
+                      os.environ.get("ORCA_CLI_COMMAND", "").strip()):
+        if not candidate:
+            continue
+        if shutil.which(candidate):
+            return candidate
+        raise CoordinatorError(
+            f"Orca CLI candidate {candidate!r} is set but not executable or not on PATH"
+        )
+    if os.environ.get("ORCA_DEV_REPO_ROOT") and shutil.which("orca-dev"):
+        return "orca-dev"
+    if sys.platform.startswith("linux"):
+        if shutil.which("orca-ide"):
+            return "orca-ide"
+        if os.environ.get("ORCA_TERMINAL_HANDLE") and shutil.which("orca"):
+            return "orca"
+    else:
+        if shutil.which("orca"):
+            return "orca"
+        if shutil.which("orca-ide"):
+            return "orca-ide"
+    raise CoordinatorError(
+        "Orca CLI not found. Tried: FACTORY_ORCA_CLI, ORCA_CLI_COMMAND, "
+        "'orca-ide' (Linux), 'orca' (macOS/other).\n"
+        "Fix: install Orca and its CLI (on macOS the command is 'orca'), run from an "
+        "Orca terminal, or set FACTORY_ORCA_CLI=/path/to/orca in config/factory.env."
+    )
 
 
 def validate_test_command(command, allowlist=None):
@@ -458,7 +537,7 @@ class Factory:
     def _load_state(self):
         if self.state_path.is_file():
             return read_json(self.state_path)
-        attachment_mode = self.run.get("sdd_mode") == "jira_attachment"
+        attachment_mode = self.run.get("sdd_mode") in PO_SDD_MODES
         phases = {
             phase: {
                 "status": "pending",
@@ -520,15 +599,100 @@ class Factory:
     def emit(self, message):
         print(f"[factory] {message}", flush=True)
 
+    # ---------- step notifications ----------
+    def _notification_channel_configured(self):
+        if os.environ.get("NOTIFICATION_PROVIDER", "").strip():
+            return True
+        return any(os.environ.get(name, "").strip() for name in (
+            "TEAMS_WEBHOOK_URL", "GOOGLE_CHAT_WEBHOOK_URL",
+            "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+        ))
+
+    def _notify_steps_allowed(self, kind):
+        raw = os.environ.get("FACTORY_NOTIFY_STEPS", "all").strip().lower()
+        if not raw or raw == "all":
+            return True
+        if raw == "none":
+            return False
+        allowed = {part.strip() for part in raw.split(",") if part.strip()}
+        return kind in allowed
+
+    def dashboard_url(self):
+        base = os.environ.get("FACTORY_DASHBOARD_URL", "http://127.0.0.1:8765").rstrip("/")
+        run_rel = f"{self.run_dir.parent.name}/{self.run_dir.name}"
+        return f"{base}/?run={urllib.parse.quote(run_rel)}"
+
+    def resume_base_command(self):
+        return (
+            "./adapters/orca/bin/factory-resume "
+            f"--workdir {shlex.quote(str(self.run.get('repository')))} "
+            f"--issue {shlex.quote(str(self.run.get('issue_ref')))}"
+        )
+
+    def notify_status(self, kind, phase, summary, extra=None):
+        """Best-effort step notification via scripts/notify.py.
+
+        Never raises and never changes run state on failure: errors are recorded
+        as notify_failed events. Sent notifications are deduplicated per run via
+        state["notifications"]["sent"][<kind>:<phase>:<key>].
+        """
+        try:
+            if not self._notify_steps_allowed(kind):
+                return
+            extra = extra or {}
+            notif = self.state.setdefault("notifications", {})
+            sent = notif.setdefault("sent", {})
+            key = f"{kind}:{phase}:{extra.get('key', '')}"
+            if key in sent:
+                return
+            if not self._notification_channel_configured():
+                if not notif.get("skipped_no_channel"):
+                    notif["skipped_no_channel"] = True
+                    self.save_state()
+                    self.event("notify_skipped", kind=kind, phase=phase,
+                               reason="no notification channel configured")
+                return
+            repo_short = Path(str(self.run.get("repository") or "")).name \
+                or self.run.get("scm_repository") or "run"
+            issue_ref = self.run.get("issue_ref") or ""
+            phase_label = phase.replace("_", " ").title()
+            status_word = extra.get("status") or kind.replace("_", " ")
+            title = f"[{repo_short} {issue_ref}] {phase_label} — {status_word}"
+            body = f"{summary}\nDashboard: {self.dashboard_url()}"
+            notify_script = self.factory_root / "scripts" / "notify.py"
+            timeout = env_int("FACTORY_NOTIFY_TIMEOUT_SECONDS", 60)
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(notify_script),
+                     "--title", title, "--text", body],
+                    capture_output=True, text=True, timeout=timeout,
+                )
+                if proc.returncode != 0:
+                    raise CoordinatorError(
+                        (proc.stderr or proc.stdout or "notify.py failed").strip()[:300]
+                    )
+            except (subprocess.TimeoutExpired, OSError, CoordinatorError) as exc:
+                self.event("notify_failed", kind=kind, phase=phase, error=str(exc)[:300])
+                self.emit(f"Warning: step notification failed ({kind} {phase}): {str(exc)[:200]}")
+                return
+            sent[key] = now_iso()
+            self.save_state()
+        except Exception as exc:  # notifications must never break the run
+            try:
+                self.event("notify_failed", kind=kind, phase=phase, error=str(exc)[:300])
+            except Exception:
+                pass
+
     # ---------- Orca CLI ----------
     def orca(self, args, timeout=120, check=True):
-        cmd = ["orca-ide", "orchestration"] + args
+        cli = orca_cli()
+        cmd = [cli, "orchestration"] + args
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         except FileNotFoundError as exc:
-            raise CoordinatorError("orca-ide not found in PATH") from exc
+            raise CoordinatorError(f"Orca CLI {cli!r} not found in PATH") from exc
         except subprocess.TimeoutExpired as exc:
-            raise CoordinatorError(f"orca-ide command timed out: {' '.join(args[:2])}") from exc
+            raise CoordinatorError(f"{cli} command timed out: {' '.join(args[:2])}") from exc
         raw = proc.stdout.strip()
         data = None
         if raw:
@@ -552,7 +716,7 @@ class Factory:
                 code = None
             suffix = f" [{code}]" if code else ""
             raise CoordinatorError(
-                f"orca-ide {' '.join(args[:2])} failed{suffix}: {detail[:600]}"
+                f"{cli} {' '.join(args[:2])} failed{suffix}: {detail[:600]}"
             )
         return proc.returncode, data, raw, proc.stderr.strip()
 
@@ -590,6 +754,16 @@ class Factory:
 
     def ensure_sdd_unchanged(self):
         run = self.run
+        if run.get("sdd_mode") == "github_comment" and run.get("po_sdd_sha256"):
+            latest = github_sdd.latest_business_sdd_sha256(
+                self.run_dir / "inputs" / "issue.json",
+                self.run.get("issue_key") or self.run.get("issue_ref"),
+            )
+            if latest and latest != run.get("po_sdd_sha256"):
+                raise CoordinatorError(
+                    "The PO's business-SDD comment changed since the run started; "
+                    "start a new run after reconciling the SDD."
+                )
         if run.get("sdd_sha256") is None:
             return
         source = run.get("sdd_source")
@@ -598,7 +772,7 @@ class Factory:
         current = sha256_file(source)
         if current != run.get("sdd_sha256"):
             reopen_hint = ""
-            if run.get("sdd_mode") == "jira_attachment":
+            if run.get("sdd_mode") in PO_SDD_MODES:
                 reopen_hint = " Use factory-resume --reopen-sdd to amend and re-approve the SDD."
             raise CoordinatorError(
                 "The SDD source changed since the run started; frozen snapshot is no longer valid. "
@@ -607,12 +781,13 @@ class Factory:
 
     # ---------- Orca workspaces / worktrees ----------
     def orca_top(self, args, timeout=120, check=True):
+        cli = orca_cli()
         try:
-            proc = subprocess.run(["orca-ide"] + args, capture_output=True, text=True, timeout=timeout)
+            proc = subprocess.run([cli] + args, capture_output=True, text=True, timeout=timeout)
         except FileNotFoundError as exc:
-            raise CoordinatorError("orca-ide not found in PATH") from exc
+            raise CoordinatorError(f"Orca CLI {cli!r} not found in PATH") from exc
         except subprocess.TimeoutExpired as exc:
-            raise CoordinatorError(f"orca-ide {' '.join(args[:2])} timed out") from exc
+            raise CoordinatorError(f"{cli} {' '.join(args[:2])} timed out") from exc
         data = None
         raw = proc.stdout.strip()
         if raw:
@@ -630,7 +805,7 @@ class Factory:
             if isinstance(data, dict):
                 err = data.get("error") or {}
                 detail = err.get("message") or detail
-            raise CoordinatorError(f"orca-ide {' '.join(args[:2])} failed: {detail[:600]}")
+            raise CoordinatorError(f"{cli} {' '.join(args[:2])} failed: {detail[:600]}")
         return proc.returncode, data, raw, proc.stderr.strip()
 
     def ensure_orca_workspace(self, path):
@@ -768,6 +943,25 @@ class Factory:
         self.save_state()
         self.write_receipt(f"gate-create-{phase}-{kind}.json", receipt or {"error": error})
         self.event("human_gate", phase=phase, kind=kind, gate_id=gate_id)
+        base_cmd = self.resume_base_command()
+        if kind == "approval":
+            resume_hint = (
+                f"Approve:  {base_cmd} --approve\n"
+                f"Reject:   {base_cmd} --reject --answer \"reason\""
+            )
+        else:
+            resume_hint = (
+                f"Answer:   {base_cmd} --answer \"...\"   (or --answer-file PATH)"
+            )
+        question_text = (question or "The run is waiting for a human decision.").strip()
+        if len(question_text) > 600:
+            question_text = question_text[:600] + "…"
+        self.notify_status(
+            "waiting_for_human", phase,
+            f"{question_text}\n{resume_hint}",
+            extra={"key": str(gate_id or gate.get("created_at") or "gate"),
+                   "status": "waiting for human"},
+        )
         return gate
 
     def query_orca_gate(self, gate_id):
@@ -811,25 +1005,36 @@ class Factory:
         return content
 
     def _writeback_approved_sdd(self, digest):
-        if self.run.get("sdd_mode") != "jira_attachment" or \
-                self.run.get("issue_tracker") != "jira":
+        sdd_mode = self.run.get("sdd_mode")
+        if sdd_mode == "jira_attachment" and self.run.get("issue_tracker") == "jira":
+            flag = "JIRA_SDD_WRITEBACK"
+        elif sdd_mode == "github_comment" and self.run.get("issue_tracker") == "github":
+            flag = "GITHUB_SDD_WRITEBACK"
+        else:
             return
-        if os.environ.get("JIRA_SDD_WRITEBACK", "true").strip().lower() in ("false", "0", "no"):
+        if os.environ.get(flag, "true").strip().lower() in ("false", "0", "no"):
             return
         previous = self.state.get("sdd_writeback") or {}
         if previous.get("status") == "succeeded" and previous.get("sha256") == digest:
             return
         try:
-            result = jira_sdd.publish_approved_sdd(
-                self.run.get("issue_key") or self.run.get("issue_ref"),
-                self.run_dir / "inputs" / "sdd.md",
-            )
+            if sdd_mode == "jira_attachment":
+                result = jira_sdd.publish_approved_sdd(
+                    self.run.get("issue_key") or self.run.get("issue_ref"),
+                    self.run_dir / "inputs" / "sdd.md",
+                )
+            else:
+                result = github_sdd.publish_approved_sdd(
+                    self.run.get("issue_key") or self.run.get("issue_ref"),
+                    self.run.get("scm_repository"),
+                    self.run_dir / "inputs" / "sdd.md",
+                )
         except Exception as exc:
             record = {"status": "failed", "error": str(exc)[:600], "at": now_iso()}
             self.state["sdd_writeback"] = record
             self.save_state()
             self.event("sdd_writeback_failed", error=record["error"])
-            self.emit(f"Warning: Jira SDD writeback failed: {record['error']}")
+            self.emit(f"Warning: {self.run.get('issue_tracker')} SDD writeback failed: {record['error']}")
             return
         record = {
             "status": "succeeded",
@@ -837,12 +1042,17 @@ class Factory:
             "attachment_id": result.get("attachment_id"),
             "filename": result.get("filename"),
             "comment_id": result.get("comment_id"),
+            "comment_url": result.get("html_url"),
             "at": now_iso(),
         }
         self.state["sdd_writeback"] = record
         self.save_state()
-        self.event("sdd_writeback_succeeded", sha256=digest, attachment_id=record["attachment_id"])
-        self.emit(f"Approved SDD attached to Jira as {record['filename']}")
+        self.event("sdd_writeback_succeeded", sha256=digest,
+                   attachment_id=record["attachment_id"], comment_id=record["comment_id"])
+        if sdd_mode == "jira_attachment":
+            self.emit(f"Approved SDD attached to Jira as {record['filename']}")
+        else:
+            self.emit(f"Approved SDD posted to the GitHub issue (comment {record['comment_id']})")
 
     def resolve_human_gate(self, decision=None, resolution=None, retry_after_block=False):
         pending = self.state.get("pending_gate")
@@ -914,6 +1124,11 @@ class Factory:
             pending["resolution"] = decision
             pending["resolved_at"] = resolved_at
             pending["resolution_text"] = resolved_text
+            self.notify_status(
+                "gate_resolved", phase,
+                f"Gate resolved: {decision}.",
+                extra={"key": str(gate_id or resolved_at), "status": f"gate {decision}d"},
+            )
             decision_record = {
                 "phase": phase,
                 "kind": kind,
@@ -1041,6 +1256,11 @@ class Factory:
         # questions gate
         pending["resolution"] = resolved_text
         pending["resolved_at"] = resolved_at
+        self.notify_status(
+            "gate_resolved", phase,
+            f"Gate answered: {resolved_text[:200]}",
+            extra={"key": str(gate_id or resolved_at), "status": "gate answered"},
+        )
         ps = self.state["phases"][phase]
         ps.setdefault("human_answers", []).append({
             "gate_id": gate_id,
@@ -1066,8 +1286,8 @@ class Factory:
     # ---------- phase output helpers ----------
     def reopen_sdd(self):
         current_phase = self.state.get("current_phase")
-        if self.run.get("sdd_mode") != "jira_attachment":
-            raise CoordinatorError("--reopen-sdd is only available for Jira-attachment SDD runs.")
+        if self.run.get("sdd_mode") not in PO_SDD_MODES:
+            raise CoordinatorError("--reopen-sdd is only available for PO-SDD runs (Jira attachment or GitHub comment).")
         if current_phase not in {"spec_validation", "feasibility", "planning"}:
             raise CoordinatorError(
                 f"--reopen-sdd is not allowed while the current phase is {current_phase!r}."
@@ -1191,6 +1411,11 @@ class Factory:
         self.event("attempt_failed", phase=phase, attempt=attempt["attempt"],
                    failures=ps["failures"], error=error[:500])
         self.emit(f"{phase} attempt {attempt['attempt']} failed: {error[:300]}")
+        self.notify_status(
+            "attempt_failed", phase,
+            f"Attempt {attempt['attempt']} of {self.max_attempts} failed: {error[:200]}",
+            extra={"key": f"attempt-{attempt['attempt']}", "status": "attempt failed"},
+        )
 
     def sleep_before_retry(self, failures):
         if failures <= 0:
@@ -1275,7 +1500,7 @@ class Factory:
             "worker-start", "--task", task_id, "--run", run_id,
             "--agent", agent,
         ]
-        if model:
+        if model and agent_supports_model(agent):
             args += ["--model", model]
         if worktree_path:
             args += ["--worktree", f"path:{worktree_path}"]
@@ -1297,13 +1522,73 @@ class Factory:
             "dispatch_id": dispatch_id, "error_code": error_code,
         }
 
+    @staticmethod
+    def worker_turn_ended(show):
+        """True when the worker's turn ended (Orca reports the agent done/idle)
+        even though it never settled its task — e.g. a terminal worker whose
+        shell commands are denied and cannot send worker_done. The activity
+        field lives at result.projection.stage.activity in `worker-show --full`
+        (seen values: "done", "unknown"; "idle" accepted too)."""
+        if not isinstance(show, dict):
+            return False
+        activity = (show.get("projection") or {}).get("stage", {}).get("activity")
+        if activity is None:
+            activity = (show.get("stage") or {}).get("activity", show.get("activity"))
+        if activity is None:
+            stack = [show]
+            while stack and activity is None:
+                obj = stack.pop()
+                if isinstance(obj, dict):
+                    for key, value in obj.items():
+                        if key == "activity" and isinstance(value, str):
+                            activity = value
+                        elif isinstance(value, (dict, list)):
+                            stack.append(value)
+                elif isinstance(obj, list):
+                    stack.extend(obj)
+        return str(activity or "").strip().lower() in ("done", "idle")
+
+    def primary_output_ready(self, phase, out_dir):
+        """(ready, filename): the phase's primary output JSON exists, parses,
+        and carries a status field. Full validation stays with the validator."""
+        name = PHASE_PRIMARY_OUTPUT.get(phase)
+        if not name:
+            return False, None
+        path = Path(out_dir) / name
+        if not path.is_file():
+            return False, name
+        try:
+            data = read_json(path)
+        except (OSError, json.JSONDecodeError):
+            return False, name
+        if not isinstance(data, dict) or "status" not in data:
+            return False, name
+        return True, name
+
+    def stop_worker_best_effort(self, dispatch_id, phase, attempt_no):
+        try:
+            rc, data, _res, raw, _err = self.orca_json(
+                ["worker-stop", "--dispatch", dispatch_id, "--json"], check=False
+            )
+            receipt = data if data is not None else raw
+            stopped = rc == 0
+        except CoordinatorError as exc:
+            receipt = {"error": str(exc)}
+            stopped = False
+        self.write_receipt(f"worker-stop-{phase}-{attempt_no}.json", receipt)
+        return stopped
+
     def poll_worker(self, dispatch_id, task_id, phase, attempt):
         timeout_seconds = env_int("FACTORY_PHASE_TIMEOUT_SECONDS", 0)
         if not timeout_seconds:
             timeout_seconds = PHASE_TIMEOUT_MINUTES.get(phase, 45) * 60
+        accept_outputs = env_int("FACTORY_ACCEPT_OUTPUTS_WITHOUT_DONE", 1) != 0
+        idle_grace = env_float("FACTORY_WORKER_IDLE_GRACE_SECONDS", 30.0)
+        idle_fail = env_float("FACTORY_WORKER_IDLE_FAIL_SECONDS", 600.0)
         deadline = time.monotonic() + timeout_seconds
         last_show = {}
         last_task = None
+        idle_since = None
         while True:
             rc, data, show, raw, err = self.orca_json(
                 ["worker-show", "--dispatch", dispatch_id, "--json"], check=False
@@ -1315,6 +1600,60 @@ class Factory:
             if task:
                 last_task = task
             task_status = str((last_task or {}).get("status", "")).lower()
+            if accept_outputs and \
+                    worker_state not in TERMINAL_WORKER_STATES and \
+                    task_status not in ("completed", "failed"):
+                rcf, dataf, show_full, _, _ = self.orca_json(
+                    ["worker-show", "--dispatch", dispatch_id, "--json", "--full"],
+                    check=False,
+                )
+                if not (rcf == 0 and isinstance(dataf, dict)) or \
+                        not self.worker_turn_ended(show_full):
+                    idle_since = None  # worker active again: reset the timer
+                else:
+                    if idle_since is None:
+                        idle_since = time.monotonic()
+                    idle = time.monotonic() - idle_since
+                    out_dir = attempt.get("output_dir") or \
+                        str(self.run_dir / "outputs" / phase)
+                    if idle >= idle_grace:
+                        ready, name = self.primary_output_ready(phase, out_dir)
+                        if ready:
+                            stopped = self.stop_worker_best_effort(
+                                dispatch_id, phase, attempt["attempt"])
+                            self.event(
+                                "worker_completed_by_outputs",
+                                phase=phase, attempt=attempt["attempt"],
+                                dispatch=dispatch_id,
+                                idle_seconds=round(idle, 1),
+                                worker_stop="ok" if stopped else "failed",
+                            )
+                            self.emit(
+                                f"{phase} attempt {attempt['attempt']}: worker's turn ended "
+                                f"without worker_done but {name} is valid — "
+                                "proceeding to output validation"
+                            )
+                            return {
+                                "outcome": "succeeded",
+                                "worker_state": worker_state or "unknown",
+                                "task_status": task_status or "unknown",
+                                "task": last_task or {},
+                                "show": last_show,
+                                "result": None,
+                                "message": "",
+                            }
+                        if idle >= idle_fail:
+                            self.stop_worker_best_effort(
+                                dispatch_id, phase, attempt["attempt"])
+                            return {
+                                "outcome": "failed",
+                                "worker_state": worker_state or "unknown",
+                                "task_status": task_status or "unknown",
+                                "task": last_task or {},
+                                "show": last_show,
+                                "message": "Worker finished its turn without "
+                                           f"writing valid outputs ({name})",
+                            }
             if worker_state in TERMINAL_WORKER_STATES or task_status in ("completed", "failed"):
                 # Give Orca a brief moment to settle both records consistently.
                 if worker_state not in TERMINAL_WORKER_STATES or task_status not in ("completed", "failed"):
@@ -1521,14 +1860,16 @@ class Factory:
                 attempt_no = len(ps.get("attempts") or []) + 1
                 out_dir = self.clean_phase_out_dir(phase)
                 role = PHASE_MODEL_ROLE.get(phase, "coordinator")
-                model = model_for_role(self.factory_root, role)
+                agent, model, model_flag = effective_model_for_role(self.factory_root, role)
                 attempt = {
                     "attempt": attempt_no,
                     "kind": "worker",
                     "status": "starting",
                     "phase": phase,
                     "role": role,
+                    "agent": agent,
                     "model": model,
+                    "model_flag": model_flag,
                     "worktree": worktree_path,
                     "output_dir": str(out_dir),
                     "started_at": now_iso(),
@@ -1538,6 +1879,12 @@ class Factory:
                 ps["status"] = "RUNNING"
                 self.state["status"] = "IN_PROGRESS"
                 self.save_state()
+                if attempt_no > 1:
+                    self.notify_status(
+                        "phase_started", phase,
+                        f"Retrying — attempt {attempt_no} of {self.max_attempts}.",
+                        extra={"key": f"attempt-{attempt_no}", "status": "retrying"},
+                    )
 
             attempt_no = attempt["attempt"]
             out_dir = self.run_dir / "outputs" / phase
@@ -1595,7 +1942,11 @@ class Factory:
                     attempt["status"] = "running"
                     self.save_state()
                 else:
-                    self.emit(f"{phase} attempt {attempt_no}: launching worker ({attempt.get('model')})")
+                    if attempt.get("model_flag", True):
+                        worker_label = attempt.get("model")
+                    else:
+                        worker_label = f"{attempt.get('agent')}, agent's own configured model"
+                    self.emit(f"{phase} attempt {attempt_no}: launching worker ({worker_label})")
                     launch = self.launch_worker(task_id, attempt.get("model"), worktree_path)
                     self.write_receipt(
                         f"worker-start-{phase}-{attempt_no}.json",
@@ -1676,6 +2027,13 @@ class Factory:
         self.save_state()
         self.event("stopped", phase=phase, status=status, reason=reason[:500])
         self.emit(f"{status}: {reason}")
+        if status in ("BLOCKED", "FAILED"):
+            failures = (self.state.get("phases", {}).get(phase) or {}).get("failures") or 0
+            self.notify_status(
+                "stopped", phase,
+                f"{reason[:300]}\nRetry:   {self.resume_base_command()} --retry",
+                extra={"key": f"{status}-{failures}", "status": status.lower()},
+            )
         return {"action": "exit", "code": 1}
 
     def handle_directive(self, phase, attempt, directive):
@@ -1694,6 +2052,11 @@ class Factory:
             self.save_state()
             self.event("phase_advanced", phase=phase, next=next_phase)
             self.emit(f"{phase} completed -> {next_phase}")
+            self.notify_status(
+                "phase_completed", phase,
+                f"Phase completed; next: {next_phase}.",
+                extra={"status": "completed"},
+            )
             return {"action": "continue"}
         if action == "loop":
             next_phase = directive.get("next")
@@ -1710,6 +2073,14 @@ class Factory:
             self.save_state()
             self.event("phase_loop", phase=phase, next=next_phase)
             self.emit(f"{phase} -> re-running {next_phase}")
+            feedback = str(directive.get("feedback") or "")[:200]
+            detail = f" Looping back to {next_phase}." + (f" {feedback}" if feedback else "")
+            loops = len((self.state["phases"].get(next_phase) or {}).get("attempts") or [])
+            self.notify_status(
+                "loop", phase,
+                f"Phase {phase} requires another pass.{detail}",
+                extra={"key": f"{next_phase}-{loops}", "status": "looping back"},
+            )
             return {"action": "continue"}
         if action == "wait_gate":
             gate = self.create_human_gate(
@@ -1787,7 +2158,9 @@ class Factory:
             "Write all required output files into the Output directory above (absolute paths).",
             "Do not modify the frozen issue/SDD snapshots and do not write outputs into the target repository.",
             "Do not call Orca `ask`; if you have blocking questions, write the required outputs with status QUESTIONS and questions.md, then finish.",
-            "When finished, end your turn normally (Orca reports worker_done automatically).",
+            "When finished, report completion exactly as your Orca worker preamble says: if it gives an "
+            "`orca orchestration send ... --type worker_done` command, run it once with a short summary "
+            "(the coordinator waits for it); if it gives none, end your turn normally.",
             "",
         ]
         assets_dir = self.run_dir / "inputs" / "assets"
@@ -1827,7 +2200,7 @@ class Factory:
 Task: Draft a complete SDD for developer review using the PO's SDD and the repository.
 
 Inputs:
-- PO SDD attachment: {po_sdd}
+- PO's business SDD: {po_sdd}
 - Screenshots directory: {assets_dir}
 - Screenshot files: {", ".join(asset_names) if asset_names else "none"}
 - SDD template: {self.factory_root / 'factory-spec' / 'sdd' / 'spec-template.md'}
@@ -1945,8 +2318,8 @@ Make real code/test changes in the working worktree; an empty diff is rejected.
 """
         elif phase == "independent_review":
             impl = self.state.get("implementation") or {}
-            developer_model = impl.get("model") or model_for_role(self.factory_root, "developer")
-            reviewer_model = attempt.get("model") or model_for_role(self.factory_root, "independent_reviewer")
+            developer_model = impl.get("model") or effective_model_for_role(self.factory_root, "developer")[1]
+            reviewer_model = attempt.get("model") or effective_model_for_role(self.factory_root, "independent_reviewer")[1]
             provider = provider_for_model(reviewer_model)
             blocking = ", ".join(sorted(blocking_review_severities()))
             spec = base + f"""
@@ -2154,7 +2527,7 @@ The implementation model is {developer_model}; state model/provider identity exa
     def capture_implementation_changes(self, attempt, out_dir):
         impl = self.ensure_implementation_worktree()
         worktree = impl["worktree"]
-        if self.run.get("sdd_mode") == "jira_attachment":
+        if self.run.get("sdd_mode") in PO_SDD_MODES:
             sdd_snapshot = self.run_dir / "inputs" / "sdd.md"
             if not sdd_snapshot.is_file():
                 raise AttemptValidationError(
@@ -2189,8 +2562,8 @@ The implementation model is {developer_model}; state model/provider identity exa
         if not base:
             raise AttemptValidationError("Implementation worktree base commit is not recorded")
         head = self.git(worktree, ["rev-parse", "HEAD"]).stdout.strip()
-        jira_attachment_mode = self.run.get("sdd_mode") == "jira_attachment"
-        if jira_attachment_mode:
+        po_sdd_mode = self.run.get("sdd_mode") in PO_SDD_MODES
+        if po_sdd_mode:
             issue_key = str(self.run.get("issue_key") or self.run.get("issue_ref"))
             sdd_prefix = f"specs/{issue_key}/"
             changed_paths = self.git(worktree, ["diff", "--name-only", base, "HEAD"]).stdout.splitlines()
@@ -2309,7 +2682,7 @@ The implementation model is {developer_model}; state model/provider identity exa
                     "review.json evidence must reference at least one changed file from "
                     "the implementation"
                 )
-        reviewer_model = attempt.get("model") or model_for_role(self.factory_root, "independent_reviewer")
+        reviewer_model = attempt.get("model") or effective_model_for_role(self.factory_root, "independent_reviewer")[1]
         reviewer_provider = provider_for_model(reviewer_model)
         reviewer_meta = review.get("reviewer")
         if not isinstance(reviewer_meta, dict) or not reviewer_meta.get("model"):
@@ -2318,7 +2691,7 @@ The implementation model is {developer_model}; state model/provider identity exa
             review["reviewer"] = reviewer_meta
             atomic_write_json(out_dir / "review.json", review)
         developer_model = (self.state.get("implementation") or {}).get("model") or \
-            model_for_role(self.factory_root, "developer")
+            effective_model_for_role(self.factory_root, "developer")[1]
         developer_provider = provider_for_model(developer_model)
         model_independent = reviewer_model != developer_model
         provider_independent = reviewer_provider != developer_provider
@@ -2513,6 +2886,12 @@ The implementation model is {developer_model}; state model/provider identity exa
                 self.state["status"] = "IN_PROGRESS"
                 out_dir = self.clean_phase_out_dir(phase)
                 self.save_state()
+                if attempt_no > 1:
+                    self.notify_status(
+                        "phase_started", phase,
+                        f"Retrying — attempt {attempt_no} of {self.max_attempts}.",
+                        extra={"key": f"attempt-{attempt_no}", "status": "retrying"},
+                    )
             else:
                 out_dir = self.clean_phase_out_dir(phase)
                 attempt["started_at"] = attempt.get("started_at") or now_iso()
@@ -2873,6 +3252,12 @@ The implementation model is {developer_model}; state model/provider identity exa
             ps["active_attempt"] = attempt_no
             ps["status"] = "RUNNING"
             self.save_state()
+            if attempt_no > 1:
+                self.notify_status(
+                    "phase_started", phase,
+                    f"Retrying — attempt {attempt_no} of {self.max_attempts}.",
+                    extra={"key": f"attempt-{attempt_no}", "status": "retrying"},
+                )
             try:
                 self.ensure_sdd_unchanged()
                 impl = self.state.get("implementation") or {}
@@ -2887,7 +3272,8 @@ The implementation model is {developer_model}; state model/provider identity exa
                 atomic_write(desc_path, description)
                 title = f"{self.run.get('issue_ref')}: {issue.get('title') or self.run.get('objective')}"
                 self.emit(f"mr_creation attempt {attempt_no}: pushing {branch} to {repository}")
-                publish_scm.git_push(worktree, branch, provider, token)
+                publish_scm.git_push(worktree, branch, provider, token,
+                                 self.run.get("scm_remote") or "origin")
                 if provider == "github":
                     result = publish_scm.create_github_pr(
                         repository, branch, base_branch, title, description, token
@@ -2926,6 +3312,11 @@ The implementation model is {developer_model}; state model/provider identity exa
                 self.save_state()
                 self.event("mr_created", url=result.get("url"), existing=result.get("existing"))
                 self.emit(f"MR/PR ready: {result.get('url')}")
+                self.notify_status(
+                    "phase_completed", phase,
+                    f"MR/PR published: {result.get('url')}",
+                    extra={"status": "completed"},
+                )
                 return {"action": "continue"}
             except (CoordinatorError, publish_scm.PublishError, AttemptValidationError, OSError) as exc:
                 error = str(exc)
@@ -2939,6 +3330,11 @@ The implementation model is {developer_model}; state model/provider identity exa
                 self.save_state()
                 self.event("mr_creation_failed", attempt=attempt_no, error=error[:500])
                 self.emit(f"mr_creation attempt {attempt_no} failed: {error[:300]}")
+                self.notify_status(
+                    "attempt_failed", phase,
+                    f"Attempt {attempt_no} of {self.max_attempts} failed: {error[:200]}",
+                    extra={"key": f"attempt-{attempt_no}", "status": "attempt failed"},
+                )
                 if "changed since the run started" in error:
                     return self.stop_phase(phase, "BLOCKED", error)
                 if ps["failures"] >= self.max_attempts:
@@ -3145,6 +3541,12 @@ The implementation model is {developer_model}; state model/provider identity exa
                 self.stop_phase(phase, "FAILED", f"Unknown phase: {phase}")
                 return 1
             self.emit(f"phase: {phase}")
+            if not ((self.state.get("phases") or {}).get(phase) or {}).get("attempts"):
+                self.notify_status(
+                    "phase_started", phase,
+                    f"Phase {phase} started.",
+                    extra={"key": "first", "status": "started"},
+                )
             try:
                 result = handlers[phase]()
             except CoordinatorError as exc:

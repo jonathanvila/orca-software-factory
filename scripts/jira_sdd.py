@@ -97,7 +97,7 @@ class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
                 same_origin = False
             if not same_origin:
                 redirected.remove_header("Authorization")
-                redirected.remove_unredirected_header("Authorization")
+                redirected.unredirected_hdrs.pop("Authorization", None)
         return redirected
 
 

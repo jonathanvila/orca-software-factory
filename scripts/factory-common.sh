@@ -30,22 +30,63 @@ factory_load_env() {
   done < "$env_file"
 }
 
-# Resolve the git 'origin' remote of a working folder and derive SCM provider,
-# host, namespace/repository path and a collision-safe run namespace.
-# Sets: ORIGIN_URL SCM_PROVIDER SCM_HOST SCM_PATH SCM_WEB_URL SCM_REPO_ID
-factory_resolve_origin() {
-  local repo="$1"
-  [[ -d "$repo/.git" || -f "$repo/.git" ]] || { echo "Not a git repository: $repo" >&2; return 1; }
+# bash-3.2-compatible case conversion (macOS ships bash 3.2 without ${var,,}).
+factory_lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+factory_upper() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]'; }
 
-  local origin
-  # Read the configured URL rather than `remote get-url`: URL rewriting such as
-  # url.<mirror>.insteadOf would otherwise hide the logical provider host/repo.
-  origin="$(git -C "$repo" config --get remote.origin.url 2>/dev/null)" || {
-    echo "No 'origin' remote configured in $repo" >&2
-    return 1
-  }
+# Resolve the Orca CLI command and export it as FACTORY_ORCA_CLI.
+# Order: FACTORY_ORCA_CLI override, ORCA_CLI_COMMAND (set inside Orca
+# sessions), orca-dev in Orca dev checkouts, then per platform: on Linux
+# 'orca-ide' (never bare 'orca' outside an Orca terminal — that is the GNOME
+# screen reader; 'orca' is only acceptable there when ORCA_TERMINAL_HANDLE is
+# set), on macOS/other 'orca' with an 'orca-ide' fallback.
+factory_resolve_orca_cli() {
+  local candidate
+  for candidate in "${FACTORY_ORCA_CLI:-}" "${ORCA_CLI_COMMAND:-}"; do
+    [[ -n "$candidate" ]] || continue
+    if command -v "$candidate" >/dev/null 2>&1; then
+      export FACTORY_ORCA_CLI="$candidate"
+      return 0
+    fi
+    echo "Orca CLI candidate '$candidate' is set but not executable or not on PATH." >&2
+    return 127
+  done
+  if [[ -n "${ORCA_DEV_REPO_ROOT:-}" ]] && command -v orca-dev >/dev/null 2>&1; then
+    export FACTORY_ORCA_CLI="orca-dev"
+    return 0
+  fi
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    if command -v orca-ide >/dev/null 2>&1; then
+      export FACTORY_ORCA_CLI="orca-ide"
+      return 0
+    fi
+    if [[ -n "${ORCA_TERMINAL_HANDLE:-}" ]] && command -v orca >/dev/null 2>&1; then
+      export FACTORY_ORCA_CLI="orca"
+      return 0
+    fi
+  else
+    if command -v orca >/dev/null 2>&1; then
+      export FACTORY_ORCA_CLI="orca"
+      return 0
+    fi
+    if command -v orca-ide >/dev/null 2>&1; then
+      export FACTORY_ORCA_CLI="orca-ide"
+      return 0
+    fi
+  fi
+  cat >&2 <<'EOF'
+Orca CLI not found. Tried: FACTORY_ORCA_CLI, ORCA_CLI_COMMAND, 'orca-ide' (Linux), 'orca' (macOS/other).
+Fix: install Orca and its CLI (on macOS the command is 'orca'), run from an Orca
+terminal, or set FACTORY_ORCA_CLI=/path/to/orca in config/factory.env.
+EOF
+  return 127
+}
 
-  local url="$origin"
+# Map a git remote URL to an SCM provider. On success echoes
+# "<host>|<provider>|<path>" and returns 0; on failure returns 1 silently so
+# candidate remotes can be probed without printing errors.
+factory_map_remote_url() {
+  local url="$1"
   if [[ "$url" =~ ^[^/@:]+@([^/:]+):(.+)$ ]]; then
     url="https://${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
   elif [[ "$url" =~ ^ssh://([^/@]+@)?([^/:]+)(:[0-9]+)?/(.+)$ ]]; then
@@ -55,7 +96,6 @@ factory_resolve_origin() {
   elif [[ "$url" =~ ^https?://([^/@]+@)?([^/:]+)(:[0-9]+)?/(.+)$ ]]; then
     url="https://${BASH_REMATCH[2]}/${BASH_REMATCH[4]}"
   else
-    echo "Unsupported origin URL: $origin" >&2
     return 1
   fi
 
@@ -67,9 +107,8 @@ factory_resolve_origin() {
   path="${path%.git}"
   path="${path%/}"
 
-  [[ -n "$host" ]] || { echo "Could not parse host from origin: $origin" >&2; return 1; }
+  [[ -n "$host" ]] || return 1
   if [[ ! "$path" =~ ^[A-Za-z0-9._~-]+(/[A-Za-z0-9._~-]+)+$ ]] || [[ "/$path/" == *"/../"* || "/$path/" == *"/./"* ]]; then
-    echo "Unsupported repository path in origin URL: $origin" >&2
     return 1
   fi
 
@@ -84,28 +123,156 @@ factory_resolve_origin() {
   gitlab_host="${gitlab_host%%:*}"
 
   local provider=""
-  if [[ "${host,,}" == "${github_host,,}" ]]; then
+  if [[ "$(factory_lower "$host")" == "$(factory_lower "$github_host")" ]]; then
     provider="github"
-  elif [[ "${host,,}" == "${gitlab_host,,}" ]]; then
+  elif [[ "$(factory_lower "$host")" == "$(factory_lower "$gitlab_host")" ]]; then
     provider="gitlab"
   else
-    echo "Cannot map origin host '$host' to GitHub or GitLab (GITHUB_HOST=${github_host}, GITLAB_BASE_URL=${GITLAB_BASE_URL:-https://gitlab.com})" >&2
     return 1
   fi
 
-  local -a parts
-  IFS='/' read -ra parts <<< "$path"
-  if [[ "$provider" == "github" && ${#parts[@]} -ne 2 ]]; then
-    echo "GitHub origin must point to owner/repo: $origin" >&2
-    return 1
+  if [[ "$provider" == "github" ]]; then
+    local -a parts
+    IFS='/' read -ra parts <<< "$path"
+    [[ ${#parts[@]} -eq 2 ]] || return 1
   fi
 
-  ORIGIN_URL="$origin"
-  SCM_PROVIDER="$provider"
-  SCM_HOST="$host"
-  SCM_PATH="$path"
-  SCM_WEB_URL="https://$host/$path"
-  SCM_REPO_ID="${host,,}__${path//\//__}"
+  printf '%s|%s|%s\n' "$host" "$provider" "$path"
+}
+
+# Print one line per configured remote: name, and its mapped host when it is a
+# supported GitHub/GitLab URL or the raw URL marked unsupported.
+factory_list_remotes() {
+  local repo="$1" r rurl rmap
+  local -a remotes
+  remotes=($(git -C "$repo" remote 2>/dev/null))
+  if [[ ${#remotes[@]} -eq 0 ]]; then
+    echo "  (no remotes configured)"
+    return 0
+  fi
+  for r in "${remotes[@]}"; do
+    rurl="$(git -C "$repo" config --get "remote.$r.url" 2>/dev/null || true)"
+    if [[ -n "$rurl" ]] && rmap="$(factory_map_remote_url "$rurl")"; then
+      printf '  %s: %s (supported)\n' "$r" "${rmap%%|*}"
+    else
+      printf '  %s: %s (unsupported)\n' "$r" "${rurl:-<no url>}"
+    fi
+  done
+}
+
+# Choose the git remote of a working folder and derive SCM provider, host,
+# namespace/repository path and a collision-safe run namespace.
+# Args: <repo> [remote name from --remote]
+# Remote selection order: --remote NAME > git config factory.remote >
+# FACTORY_GIT_REMOTE (comma-separated preference list) > branch upstream >
+# 'origin' > the only supported remote.
+# Sets: SCM_REMOTE ORIGIN_URL SCM_PROVIDER SCM_HOST SCM_PATH SCM_WEB_URL SCM_REPO_ID
+factory_resolve_origin() {
+  local repo="$1"
+  local cli_remote="${2:-}"
+  [[ -d "$repo/.git" || -f "$repo/.git" ]] || { echo "Not a git repository: $repo" >&2; return 1; }
+
+  local name="" url="" mapped="" source=""
+
+  local explicit="$cli_remote"
+  local explicit_source="--remote"
+  if [[ -z "$explicit" ]]; then
+    explicit="$(git -C "$repo" config --get factory.remote 2>/dev/null || true)"
+    [[ -n "$explicit" ]] && explicit_source="git config factory.remote"
+  fi
+
+  if [[ -n "$explicit" ]]; then
+    url="$(git -C "$repo" config --get "remote.$explicit.url" 2>/dev/null || true)"
+    [[ -n "$url" ]] || { echo "Remote '$explicit' ($explicit_source) is not configured in $repo" >&2; return 1; }
+    mapped="$(factory_map_remote_url "$url")" || {
+      echo "Remote '$explicit' ($explicit_source) does not map to GitHub or GitLab: $url" >&2
+      return 1
+    }
+    name="$explicit"
+    source="$explicit_source"
+  elif [[ -n "${FACTORY_GIT_REMOTE:-}" ]]; then
+    local entry cand_url
+    local -a entries
+    IFS=',' read -ra entries <<< "$FACTORY_GIT_REMOTE"
+    for entry in "${entries[@]}"; do
+      entry="$(printf '%s' "$entry" | tr -d '[:space:]')"
+      [[ -n "$entry" ]] || continue
+      cand_url="$(git -C "$repo" config --get "remote.$entry.url" 2>/dev/null || true)"
+      [[ -n "$cand_url" ]] || continue
+      if mapped="$(factory_map_remote_url "$cand_url")"; then
+        name="$entry"
+        url="$cand_url"
+        source="FACTORY_GIT_REMOTE"
+        break
+      fi
+    done
+    if [[ -z "$name" ]]; then
+      echo "No remote from FACTORY_GIT_REMOTE ($FACTORY_GIT_REMOTE) exists in $repo and maps to GitHub or GitLab:" >&2
+      factory_list_remotes "$repo" >&2
+      return 1
+    fi
+  else
+    local branch="" upstream="" uurl="" ourl=""
+    branch="$(git -C "$repo" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+    if [[ -n "$branch" && "$branch" != "HEAD" ]]; then
+      upstream="$(git -C "$repo" config --get "branch.$branch.remote" 2>/dev/null || true)"
+    fi
+    if [[ -n "$upstream" ]]; then
+      uurl="$(git -C "$repo" config --get "remote.$upstream.url" 2>/dev/null || true)"
+      if [[ -n "$uurl" ]] && mapped="$(factory_map_remote_url "$uurl")"; then
+        name="$upstream"
+        url="$uurl"
+        source="upstream of '$branch'"
+      fi
+    fi
+    if [[ -z "$name" ]]; then
+      ourl="$(git -C "$repo" config --get remote.origin.url 2>/dev/null || true)"
+      if [[ -n "$ourl" ]] && mapped="$(factory_map_remote_url "$ourl")"; then
+        name="origin"
+        url="$ourl"
+        source="origin"
+      fi
+    fi
+    if [[ -z "$name" ]]; then
+      local r rurl rmap count=0 cand="" cand_url="" cand_map=""
+      for r in $(git -C "$repo" remote 2>/dev/null); do
+        rurl="$(git -C "$repo" config --get "remote.$r.url" 2>/dev/null || true)"
+        [[ -n "$rurl" ]] || continue
+        if rmap="$(factory_map_remote_url "$rurl")"; then
+          count=$((count + 1))
+          cand="$r"
+          cand_url="$rurl"
+          cand_map="$rmap"
+        fi
+      done
+      if [[ $count -eq 1 ]]; then
+        name="$cand"
+        url="$cand_url"
+        mapped="$cand_map"
+        source="only supported remote"
+      else
+        echo "Could not select a git remote in $repo: none or several configured remotes map to GitHub or GitLab." >&2
+        factory_list_remotes "$repo" >&2
+        echo "Pick one with --remote NAME, 'git -C $repo config factory.remote NAME', or FACTORY_GIT_REMOTE in config/factory.env." >&2
+        return 1
+      fi
+    fi
+  fi
+
+  local scm_host scm_provider scm_path
+  IFS='|' read -r scm_host scm_provider scm_path <<< "$mapped"
+
+  SCM_REMOTE="$name"
+  ORIGIN_URL="$url"
+  SCM_PROVIDER="$scm_provider"
+  SCM_HOST="$scm_host"
+  SCM_PATH="$scm_path"
+  SCM_WEB_URL="https://$scm_host/$scm_path"
+  SCM_REPO_ID="$(factory_lower "$scm_host")__${scm_path//\//__}"
+
+  if [[ "$name" != "origin" || "$source" != "origin" ]]; then
+    echo "Using git remote '$name' ($SCM_WEB_URL) - $source" >&2
+  fi
 }
 
 # Infer or validate the issue tracker and produce a canonical issue key.
@@ -136,7 +303,8 @@ factory_normalize_issue() {
       ISSUE_KEY="${BASH_REMATCH[1]}"
       ;;
     jira)
-      local upper="${raw^^}"
+      local upper
+      upper="$(factory_upper "$raw")"
       if [[ ! "$upper" =~ ^[A-Z][A-Z0-9_]+-[0-9]+$ ]]; then
         echo "Jira issue ID must look like PROJ-123: $raw" >&2
         return 1

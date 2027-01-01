@@ -8,10 +8,10 @@ The approved Markdown SDD is the functional source of truth for the factory run.
 2. Otherwise, the factory searches the target working folder in the following order:
    - `specs/<ISSUE>/spec.md` or `specs/<ISSUE>.md`
    - `docs/specs/<ISSUE>.md` or `docs/specs/<ISSUE>/spec.md`
-   - for numeric GitHub issue IDs, a unique `specs/NNN-*.md` or `docs/specs/NNN-*.md` where NNN is zero-padded to 3 digits (e.g. issue 1 -> `docs/specs/001-promo-codes.md`)
-3. If no local SDD is found for a Jira issue, the factory imports a Markdown attachment from Jira. Use `--sdd-attachment NAME` when Jira has more than one distinct Markdown filename. Re-uploads with the same filename are treated as versions, and the latest is selected.
+   - a Markdown file directly under `specs/` or `docs/specs/` whose content explicitly references the issue (issue URL, `issue #N`/`#N`, or the Jira key); a numbered `NNN-*.md` file that does not reference the issue is ignored
+3. If no local SDD is found, the factory imports the PO's business SDD: for Jira, a Markdown attachment (`--sdd-attachment NAME` picks one when several exist; same-name re-uploads are versions and the latest is selected); for GitHub, the most recent issue comment starting with `<!-- orca-factory:business-sdd -->` or a `<ISSUE>-SDD.md` upload linked in the issue body or a comment (`--sdd-comment ID` overrides).
 
-In local mode, SDD drafting is skipped and the run starts at validation. In Jira attachment mode, the Product Owner can attach an SDD and screenshots without repository access. `factory-start` imports those files, an AI agent drafts the technical sections, and the developer amends and approves the draft. Approval freezes the SDD and screenshots for the run, writes the approved SDD back to Jira, and starts validation.
+In local mode, SDD drafting is skipped and the run starts at validation. In PO-SDD mode, the Product Owner can supply the SDD and screenshots through the tracker (Jira attachment or GitHub issue comment/upload) without repository access. `factory-start` imports them, an AI agent drafts the technical sections, and the developer amends and approves the draft. Approval freezes the SDD and screenshots for the run, writes the approved SDD back to the tracker, and starts validation.
 
 Validator outcomes:
 - `PASS`: requirements and acceptance criteria are sufficiently clear.

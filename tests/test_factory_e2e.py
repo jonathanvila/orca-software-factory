@@ -97,6 +97,9 @@ if args[:1] == ["worktree"] and len(args) > 1 and args[1] == "create":
     save()
     out({"ok": True, "result": {"worktree": wt}})
 
+if args[:1] == ["--version"]:
+    print("9.9.9-fake")
+    sys.exit(0)
 if args[:1] != ["orchestration"]:
     out({"ok": False, "error": {"code": "invalid_argument", "message": f"unsupported args {args}"}}, 2)
 
@@ -132,10 +135,11 @@ if cmd == "worker-start":
     tid = opt("--task")
     worktree = (opt("--worktree") or "").replace("path:", "")
     model = opt("--model", "")
+    agent = opt("--agent", "")
     did = next_id("ctx")
     data["dispatches"][did] = {
         "dispatchId": did, "taskId": tid, "model": model, "worktree": worktree,
-        "state": "working", "polls": 0,
+        "agent": agent, "state": "working", "polls": 0,
     }
     data["tasks"][tid]["status"] = "dispatched"
     save()
@@ -177,6 +181,14 @@ if cmd == "worker-show":
         if scenario.get("hold_phase") == phase:
             save()
             out({"ok": True, "result": {"dispatchId": did, "taskId": d["taskId"], "state": "working"}})
+        if scenario.get("never_settles") and d.get("outputs_written"):
+            # Simulated worker ended its turn already; it only reports activity.
+            d["activity"] = scenario.get("worker_activity", "done")
+            save()
+            out({"ok": True, "result": {
+                "dispatchId": did, "taskId": d["taskId"], "state": "working",
+                "activity": d["activity"],
+            }})
         odir.mkdir(parents=True, exist_ok=True)
 
         def write_json(name, obj):
@@ -194,7 +206,9 @@ if cmd == "worker-show":
                 "dispatchId": did, "taskId": d["taskId"], "state": "failed",
             }})
         qphase = scenario.get("questions_phase")
-        if phase == "sdd_drafting":
+        if scenario.get("suppress_outputs") in (True, phase):
+            pass  # worker ends its turn without writing any outputs
+        elif phase == "sdd_drafting":
             draft = (
                 "# SDD PROJ-123\n\n"
                 "FR-1: app.txt contains feature.\n\n"
@@ -325,6 +339,16 @@ if cmd == "worker-show":
                 (odir / "review-report.md").write_text("# Review\n\nApproved.\n")
         else:
             raise RuntimeError(f"unknown phase {phase}")
+        if scenario.get("never_settles"):
+            # Worker wrote outputs (or not, when suppressed) but its turn ended
+            # without worker_done: the task/dispatch stay unsettled.
+            d["outputs_written"] = True
+            d["activity"] = scenario.get("worker_activity", "done")
+            save()
+            out({"ok": True, "result": {
+                "dispatchId": did, "taskId": d["taskId"], "state": "working",
+                "activity": d["activity"],
+            }})
         task["status"] = "completed"
         task["result"] = json.dumps({
             "provenance": "worker_report", "outcome": "succeeded",
@@ -373,7 +397,8 @@ out({"ok": False, "error": {"code": "invalid_argument", "message": f"unknown orc
 
 class MockServer:
     def __init__(self, fail_notification_times=0, jira_attachments=None,
-                 fail_jira_attachment_times=0):
+                 fail_jira_attachment_times=0, github_comments=None,
+                 github_uploads=None, cdn_files=None):
         self.log = []
         self.requests = []
         self.prs = []
@@ -382,6 +407,17 @@ class MockServer:
         self.fail_jira_attachment_times = fail_jira_attachment_times
         self.jira_attachment_data = {}
         self.jira_attachment_uploads = []
+        self.github_comments = github_comments if github_comments is not None else [{
+            "id": 900,
+            "html_url": "https://github.com/acme/widgets/issues/1#issuecomment-900",
+            "user": {"login": "bob"},
+            "created_at": "2026-01-03T00:00:00Z",
+            "updated_at": "2026-01-03T00:00:00Z",
+            "body": "Please proceed",
+        }]
+        self.github_comment_posts = []
+        self.github_uploads = github_uploads or {}
+        self.cdn_requests = []
         self.issues = {
             "1": {
                 "title": "Add feature", "state": "open",
@@ -441,11 +477,19 @@ class MockServer:
                     else:
                         self.send_bytes(200, content[0], content[1])
                 elif path.startswith("/repos/acme/widgets/issues/") and path.endswith("/comments"):
-                    self.send_json(200, [{
-                        "user": {"login": "bob"},
-                        "created_at": "2026-01-03T00:00:00Z",
-                        "body": "Please proceed",
-                    }])
+                    self.send_json(200, parent.github_comments)
+                elif path.startswith("/user-attachments/") or path.startswith("/cdn/"):
+                    entry = parent.github_uploads.get(path) or parent.cdn_data.get(path)
+                    if entry is None:
+                        self.send_json(404, {"message": "upload not found"})
+                    elif entry[0] == "redirect":
+                        self.send_response(302)
+                        self.send_header(
+                            "Location",
+                            f"http://127.0.0.1:{parent.cdn_port}{entry[1]}")
+                        self.end_headers()
+                    else:
+                        self.send_bytes(200, entry[0], entry[1])
                 elif path.startswith("/repos/acme/widgets/issues/"):
                     num = path.rsplit("/", 1)[-1]
                     if num in parent.issues:
@@ -484,6 +528,15 @@ class MockServer:
                         self.send_json(200, [{"id": "9001", "filename": filename}])
                 elif path == "/rest/api/2/issue/PROJ-123/comment":
                     self.send_json(201, {"id": "7001"})
+                elif path.startswith("/repos/acme/widgets/issues/") and path.endswith("/comments"):
+                    cid = 8000 + len(parent.github_comment_posts) + 1
+                    rec = {
+                        "id": cid,
+                        "html_url": f"https://github.com/acme/widgets/issues/1#issuecomment-{cid}",
+                        "body": body.get("body"),
+                    }
+                    parent.github_comment_posts.append(rec)
+                    self.send_json(201, rec)
                 elif path == "/repos/acme/widgets/pulls":
                     num = len(parent.prs) + 1
                     pr = {
@@ -524,6 +577,35 @@ class MockServer:
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
+        self.cdn_data = {}
+        for path, entry in (cdn_files or {}).items():
+            content, ctype = entry
+            if isinstance(content, str):
+                content = content.encode("utf-8")
+            self.cdn_data[path] = (content, ctype)
+
+        class CdnHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                parent.cdn_requests.append(("GET", self.path, dict(self.headers)))
+                entry = parent.cdn_data.get(urllib.parse.urlsplit(self.path).path)
+                if entry is None:
+                    body = b"{}"
+                    self.send_response(404)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", entry[1])
+                    self.send_header("Content-Length", str(len(entry[0])))
+                    self.end_headers()
+                    self.wfile.write(entry[0])
+
+        self.cdn_server = ThreadingHTTPServer(("127.0.0.1", 0), CdnHandler)
+        self.cdn_port = self.cdn_server.server_address[1]
         for index, item in enumerate(jira_attachments or [], start=1):
             attachment_id = str(item.get("id") or index)
             filename = str(item.get("filename") or f"attachment-{index}.bin")
@@ -545,9 +627,11 @@ class MockServer:
                 ),
             })
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.cdn_server.serve_forever, daemon=True).start()
 
     def close(self):
         self.server.shutdown()
+        self.cdn_server.shutdown()
 
 
 def run_cmd(cmd, cwd, env, check=True, timeout=120):
@@ -580,13 +664,27 @@ def wait_for(predicate, timeout=10, interval=0.05, description="condition"):
 @contextlib.contextmanager
 def scenario_env(name, scenario=None, config_extra=None, origin_url="https://github.com/acme/widgets.git",
                  issue="1", fail_notification_times=0, sdd_rel="docs/specs/001-feature.md",
-                 jira_attachments=None, fail_jira_attachment_times=0):
+                 jira_attachments=None, fail_jira_attachment_times=0, remote_name="origin",
+                 extra_remotes=None, upstream=False, github_comments=None,
+                 github_uploads=None, cdn_files=None):
     server = MockServer(
         fail_notification_times=fail_notification_times,
         jira_attachments=jira_attachments,
         fail_jira_attachment_times=fail_jira_attachment_times,
+        github_comments=github_comments,
+        github_uploads=github_uploads,
+        cdn_files=cdn_files,
     )
-    base = Path(tempfile.mkdtemp(prefix=f"factory-{name}-", dir="/tmp/opencode"))
+    for comments in (server.github_comments or []):
+        for key, value in list(comments.items()):
+            if isinstance(value, str) and "{port}" in value:
+                comments[key] = value.replace("{port}", str(server.port))
+    for path, entry in list(server.github_uploads.items()):
+        content = entry[0]
+        if isinstance(content, str) and "{port}" in content:
+            server.github_uploads[path] = (
+                content.replace("{port}", str(server.port)),) + tuple(entry[1:])
+    base = Path(tempfile.mkdtemp(prefix=f"factory-{name}-", dir="/tmp/opencode")).resolve()
     try:
         factory = base / "factory"
         factory.mkdir()
@@ -636,12 +734,23 @@ def scenario_env(name, scenario=None, config_extra=None, origin_url="https://git
 
         target = base / "widgets"
         run_cmd(["git", "init", "-q", "-b", "main", str(target)], cwd=base, env=os.environ)
-        run_cmd(["git", "-C", str(target), "remote", "add", "origin", origin_url],
+        run_cmd(["git", "-C", str(target), "remote", "add", remote_name, origin_url],
                 cwd=base, env=os.environ)
+        for rname, rurl in (extra_remotes or {}).items():
+            run_cmd(["git", "-C", str(target), "remote", "add", rname, rurl],
+                    cwd=base, env=os.environ)
+        if upstream:
+            run_cmd(["git", "-C", str(target), "config", "branch.main.remote", remote_name],
+                    cwd=base, env=os.environ)
+            run_cmd(["git", "-C", str(target), "config", "branch.main.merge", "refs/heads/main"],
+                    cwd=base, env=os.environ)
         sdd_path = target / sdd_rel if sdd_rel else None
         if sdd_path:
             sdd_path.parent.mkdir(parents=True, exist_ok=True)
-            sdd_path.write_text("# Spec 001\n\nFR-1: app.txt contains feature.\n")
+            sdd_path.write_text(
+                "# Spec 001\n\nFR-1: app.txt contains feature.\n"
+                f"Refs issue #{issue}.\n"
+            )
         (target / "app.txt").write_text("base\n")
         (target / "tests").mkdir()
         (target / "tests/test_app.py").write_text(
@@ -659,7 +768,7 @@ def scenario_env(name, scenario=None, config_extra=None, origin_url="https://git
             k: v for k, v in os.environ.items()
             if not k.startswith((
                 "GITHUB_", "GITLAB_", "JIRA_", "NOTIFICATION_", "TEAMS_", "GOOGLE_",
-                "TELEGRAM_", "FACTORY_", "FAKE_ORCA_", "GIT_CONFIG_",
+                "TELEGRAM_", "FACTORY_", "FAKE_ORCA_", "GIT_CONFIG_", "ORCA_",
             ))
         }
         env.update({
@@ -782,6 +891,123 @@ def test_happy_path():
         assert len([r for r in c["server"].requests if r[0] == "POST"]) == posts_before
 
 
+
+def test_non_origin_remote_flow():
+    with scenario_env(
+        "nonorigin", remote_name="github",
+        extra_remotes={"origin": "https://git.internal.example/grp/repo.git"},
+        upstream=True,
+    ) as c:
+        out = start(c)
+        assert "Using git remote 'github'" in out.stderr
+        assert "WAITING_FOR_HUMAN (planning / approval)" in out.stdout
+        run_json = _load_json(c["run_dir"] / "run.json")
+        assert run_json["scm_remote"] == "github"
+        assert run_json["scm_provider"] == "github"
+        out = resume(c, "--approve")
+        assert "WAITING_FOR_HUMAN (mr_creation / approval)" in out.stdout
+        out = resume(c, "--approve")
+        assert "Status: COMPLETED" in out.stdout
+        mr = _load_json(c["run_dir"] / "outputs/mr_creation/merge-request.json")
+        assert mr["provider"] == "github"
+        # The branch was pushed to the 'github' remote (URL rewritten to bare).
+        branches = run_cmd(["git", "--git-dir", str(c["bare"]), "branch"],
+                           cwd=c["base"], env=os.environ).stdout
+        assert "factory/1-" in branches
+
+
+def test_resume_scans_remotes_for_run():
+    with scenario_env(
+        "resumescan", remote_name="github",
+        extra_remotes={
+            "origin": "https://git.internal.example/grp/repo.git",
+            "gitlab": "https://gitlab.example/grp/repo.git",
+        },
+    ) as c:
+        out = start(c, "--remote", "github")
+        assert "Using git remote 'github'" in out.stderr
+        # No upstream, unsupported 'origin' and two supported remotes: the
+        # automatic resolution cannot pick one, so resume scans for the run.
+        out = resume(c, "--approve")
+        assert "Using git remote 'github'" in out.stderr
+        assert "WAITING_FOR_HUMAN (mr_creation / approval)" in out.stdout
+        out = resume(c, "--approve")
+        assert "Status: COMPLETED" in out.stdout
+
+
+def worker_starts(c):
+    return list(orca_state(c)["dispatches"].values())
+
+
+def test_agent_supports_model():
+    sys.path.insert(0, str(FACTORY_REPO / "scripts"))
+    import factory_coordinator as fc
+
+    saved = os.environ.pop("FACTORY_AGENT_MODEL_SELECTION", None)
+    try:
+        assert fc.agent_supports_model("opencode2")
+        assert fc.agent_supports_model("Claude")
+        assert not fc.agent_supports_model("devin")
+        assert not fc.agent_supports_model("")
+        os.environ["FACTORY_AGENT_MODEL_SELECTION"] = "always"
+        assert fc.agent_supports_model("devin")
+        os.environ["FACTORY_AGENT_MODEL_SELECTION"] = "never"
+        assert not fc.agent_supports_model("opencode2")
+    finally:
+        if saved is None:
+            os.environ.pop("FACTORY_AGENT_MODEL_SELECTION", None)
+        else:
+            os.environ["FACTORY_AGENT_MODEL_SELECTION"] = saved
+
+
+def test_agent_without_model_selection():
+    with scenario_env("devin-agent", config_extra={"FACTORY_AGENT_CLI": "devin"}) as c:
+        out = start(c)
+        assert "WAITING_FOR_HUMAN (planning / approval)" in out.stdout
+        out = resume(c, "--approve")
+        assert "WAITING_FOR_HUMAN (mr_creation / approval)" in out.stdout
+        assert "agent's own configured model" in out.stdout
+        out = resume(c, "--approve")
+        assert "Status: COMPLETED" in out.stdout
+        starts = worker_starts(c)
+        assert starts, "no worker-start calls recorded"
+        assert all(d["agent"] == "devin" for d in starts), starts
+        assert all(d["model"] == "" for d in starts), starts
+        st = state(c)
+        assert st["phases"]["implementation"]["attempts"][0]["model"] == "devin/default"
+        indep = st["independence"]
+        assert indep["implementation_model"] == "devin/default"
+        assert indep["reviewer_model"] == "devin/default"
+        assert indep["degraded"] is True
+
+
+def test_default_agent_passes_model():
+    with scenario_env("modelsel-default") as c:
+        start(c)
+        starts = worker_starts(c)
+        assert starts, "no worker-start calls recorded"
+        assert all(d["agent"] == "opencode2" for d in starts), starts
+        assert all(d["model"] for d in starts), starts
+
+
+def test_agent_model_selection_override():
+    with scenario_env("modelsel-never",
+                      config_extra={"FACTORY_AGENT_MODEL_SELECTION": "never"}) as c:
+        start(c)
+        starts = worker_starts(c)
+        assert starts, "no worker-start calls recorded"
+        assert all(d["agent"] == "opencode2" for d in starts), starts
+        assert all(d["model"] == "" for d in starts), starts
+    with scenario_env("modelsel-always", config_extra={
+        "FACTORY_AGENT_CLI": "devin",
+        "FACTORY_AGENT_MODEL_SELECTION": "always",
+    }) as c:
+        start(c)
+        starts = worker_starts(c)
+        assert starts, "no worker-start calls recorded"
+        assert all(d["agent"] == "devin" for d in starts), starts
+        assert all(d["model"] for d in starts), starts
+
 def test_questions_gate_and_review_cycle():
     sc = {"questions_phase": "spec_validation", "review_changes_left": 1}
     with scenario_env("questions-review", scenario=sc) as c:
@@ -896,7 +1122,8 @@ def test_mr_rejection_blocks_publication():
 
 
 def test_notification_retry_is_idempotent_for_publication():
-    with scenario_env("notify-retry", fail_notification_times=1) as c:
+    with scenario_env("notify-retry", fail_notification_times=1,
+                      config_extra={"FACTORY_NOTIFY_STEPS": "none"}) as c:
         start(c)
         resume(c, "--approve")
         out = resume(c, "--approve", check=False)
@@ -929,8 +1156,8 @@ def test_teams_notification_payload():
         out = resume(c, "--approve")
         assert "Status: COMPLETED" in out.stdout, out.stdout
         posts = [r for r in c["server"].requests if r[0] == "POST" and r[1] == "/teams"]
-        assert len(posts) == 1
-        payload = posts[0][3]
+        assert len(posts) >= 1
+        payload = posts[-1][3]
         assert payload["@type"] == "MessageCard"
         assert "pull/1" in payload["text"]
         receipt = _load_json(c["run_dir"] / "outputs/notification/notification.json")
@@ -958,8 +1185,8 @@ def test_telegram_notification_payload():
             r for r in c["server"].requests
             if r[0] == "POST" and r[1] == "/bot123456:test-secret-token/sendMessage"
         ]
-        assert len(posts) == 1
-        payload = posts[0][3]
+        assert len(posts) >= 1
+        payload = posts[-1][3]
         assert payload["chat_id"] == "987654321"
         assert "pull/1" in payload["text"]
         receipt_path = c["run_dir"] / "outputs/notification/notification.json"
@@ -975,7 +1202,7 @@ def test_telegram_notification_payload():
 def test_gitlab_merge_request():
     # Start the server first so the GitLab origin and API base share its port.
     server = MockServer()
-    base = Path(tempfile.mkdtemp(prefix="factory-gitlab-", dir="/tmp/opencode"))
+    base = Path(tempfile.mkdtemp(prefix="factory-gitlab-", dir="/tmp/opencode")).resolve()
     try:
         origin_url = f"http://127.0.0.1:{server.port}/acme/widgets.git"
         factory = base / "factory"
@@ -1033,7 +1260,7 @@ def test_gitlab_merge_request():
             k: v for k, v in os.environ.items()
             if not k.startswith((
                 "GITHUB_", "GITLAB_", "JIRA_", "NOTIFICATION_", "TEAMS_", "GOOGLE_",
-                "TELEGRAM_", "FACTORY_", "FAKE_ORCA_", "GIT_CONFIG_",
+                "TELEGRAM_", "FACTORY_", "FAKE_ORCA_", "GIT_CONFIG_", "ORCA_",
             ))
         }
         env.update({
@@ -1210,6 +1437,215 @@ def test_jira_attachment_sdd_flow():
             cwd=c["base"], env=os.environ, capture_output=True, check=True,
         )
         assert asset.stdout == screen
+
+
+def _gh_comment(cid, body, created="2026-01-05T00:00:00Z"):
+    return {
+        "id": cid, "created_at": created, "updated_at": created,
+        "html_url": f"https://github.com/acme/widgets/issues/1#issuecomment-{cid}",
+        "user": {"login": "po"}, "body": body,
+    }
+
+
+def test_github_business_sdd_flow():
+    comments = [
+        _gh_comment(101, "Plain comment, no marker"),
+        _gh_comment(102, "<!-- orca-factory:business-sdd v=1 -->\n\n"
+                    "Business SDD for the feature.\n\n"
+                    "![Shot](http://127.0.0.1:{port}/user-attachments/assets/shot.png)\n"),
+    ]
+    png = b"\x89PNG\r\n\x1a\nfakepng"
+    with scenario_env(
+        "gh-sdd", sdd_rel=None, github_comments=comments,
+        github_uploads={"/user-attachments/assets/shot.png": (png, "image/png")},
+    ) as c:
+        out = start(c)
+        assert "WAITING_FOR_HUMAN (sdd_drafting / approval)" in out.stdout, out.stdout
+        run_json = _load_json(c["run_dir"] / "run.json")
+        assert run_json["sdd_mode"] == "github_comment"
+        assert run_json["po_sdd_sha256"]
+        assert run_json["agent_cli"] == "opencode2"
+        assert run_json["runtime_version"] == "9.9.9-fake"
+        po_sdd = (c["run_dir"] / "inputs/po-sdd.md").read_text()
+        assert "Business SDD for the feature." in po_sdd
+        assert "![Shot](assets/shot.png)" in po_sdd
+        assert (c["run_dir"] / "inputs/assets/shot.png").read_bytes() == png
+        assert (c["target"] / "specs/1/assets/shot.png").read_bytes() == png
+        imp = _load_json(c["run_dir"] / "inputs/sdd-import.json")
+        assert imp["source"] == "github_comment"
+        assert imp["kind"] == "comment_body"
+        assert imp["comment"]["id"] == "102"
+
+        _approve_initial_sdd(c)
+        out = resume(c, "--approve")
+        assert "WAITING_FOR_HUMAN (planning / approval)" in out.stdout, out.stdout
+        assert state(c)["sdd_writeback"]["status"] == "succeeded"
+        posts = c["server"].github_comment_posts
+        assert len(posts) == 1
+        assert posts[0]["body"].startswith("<!-- orca-factory:approved-sdd sha256=")
+        assert "<details><summary>Approved SDD</summary>" in posts[0]["body"]
+
+        out = resume(c, "--approve")
+        assert "WAITING_FOR_HUMAN (mr_creation / approval)" in out.stdout, out.stdout
+        out = resume(c, "--approve")
+        assert "Status: COMPLETED" in out.stdout, out.stdout
+        branch = state(c)["implementation"]["branch"]
+        asset = subprocess.run(
+            ["git", "--git-dir", str(c["bare"]), "show",
+             f"{branch}:specs/1/assets/shot.png"],
+            cwd=c["base"], env=os.environ, capture_output=True, check=True)
+        assert asset.stdout == png
+
+
+def test_github_sdd_comment_variants():
+    comments = [
+        _gh_comment(1, "<!-- orca-factory:business-sdd -->\n\nOLDER\n",
+                    created="2026-01-01T00:00:00Z"),
+        _gh_comment(2, "<!-- orca-factory:business-sdd v=2 -->\n\nNEWER\n",
+                    created="2026-01-03T00:00:00Z"),
+    ]
+    with scenario_env("gh-sdd-latest", sdd_rel=None, github_comments=comments) as c:
+        start(c)
+        assert "NEWER" in (c["run_dir"] / "inputs/po-sdd.md").read_text()
+        imp = _load_json(c["run_dir"] / "inputs/sdd-import.json")
+        assert imp["comment"]["id"] == "2"
+    with scenario_env("gh-sdd-override", sdd_rel=None, github_comments=comments) as c:
+        start(c, "--sdd-comment", "1")
+        po_sdd = (c["run_dir"] / "inputs/po-sdd.md").read_text()
+        assert "OLDER" in po_sdd
+        imp = _load_json(c["run_dir"] / "inputs/sdd-import.json")
+        assert imp["comment"]["id"] == "1"
+    with scenario_env("gh-sdd-none", sdd_rel=None,
+                      github_comments=[_gh_comment(1, "just chatter")]) as c:
+        failed = start(c, check=False)
+        assert failed.returncode == 1, (failed.stdout, failed.stderr)
+        assert "business-SDD comment" in failed.stderr
+        assert "issue-sdd" in failed.stderr
+
+
+def test_github_sdd_attached_file():
+    file_url = "http://127.0.0.1:{port}/user-attachments/files/7/1-SDD.md"
+    other_url = "http://127.0.0.1:{port}/user-attachments/files/8/2-SDD.md"
+    comments = [
+        _gh_comment(5, "<!-- orca-factory:business-sdd -->\n\nMARKER BODY\n",
+                    created="2026-01-01T00:00:00Z"),
+        _gh_comment(6, f"Spec file: [1-SDD.md]({file_url})",
+                    created="2026-01-03T00:00:00Z"),
+        _gh_comment(7, f"unrelated upload: [2-SDD.md]({other_url})",
+                    created="2026-01-04T00:00:00Z"),
+    ]
+    with scenario_env(
+        "gh-sdd-file", sdd_rel=None, github_comments=comments,
+        github_uploads={
+            "/user-attachments/files/7/1-SDD.md": ("redirect", "/cdn/1-SDD.md"),
+        },
+        cdn_files={"/cdn/1-SDD.md": ("# File SDD\n\nFROM FILE\n", "text/markdown")},
+    ) as c:
+        out = start(c)
+        assert "WAITING_FOR_HUMAN (sdd_drafting / approval)" in out.stdout, out.stdout
+        po_sdd = (c["run_dir"] / "inputs/po-sdd.md").read_text()
+        assert "FROM FILE" in po_sdd and "MARKER BODY" not in po_sdd
+        imp = _load_json(c["run_dir"] / "inputs/sdd-import.json")
+        assert imp["kind"] == "attached_file"
+        assert imp["file_url"].endswith("/1-SDD.md")
+        uploads = [r for r in c["server"].requests
+                   if r[0] == "GET" and r[1].startswith("/user-attachments/")]
+        assert uploads and any("Bearer" in str(r[2].get("Authorization"))
+                               for r in uploads), uploads
+        assert c["server"].cdn_requests
+        assert all(r[2].get("Authorization") is None
+                   for r in c["server"].cdn_requests)
+
+
+def test_github_sdd_oversized_writeback():
+    comments = [_gh_comment(1, "<!-- orca-factory:business-sdd -->\n\nPO body\n")]
+    with scenario_env("gh-sdd-big", sdd_rel=None, github_comments=comments) as c:
+        start(c)
+        source = c["target"] / "specs/1/spec.md"
+        source.write_text("# Big SDD\n\n" + "x" * 70000)
+        out = resume(c, "--approve")
+        assert "WAITING_FOR_HUMAN (planning / approval)" in out.stdout, out.stdout
+        posts = c["server"].github_comment_posts
+        assert len(posts) == 1
+        assert posts[0]["body"].startswith("<!-- orca-factory:approved-sdd sha256=")
+        assert "<details>" not in posts[0]["body"]
+        assert "specs/1/spec.md" in posts[0]["body"]
+
+
+def _chat_texts(c):
+    return [
+        r[3].get("text", "")
+        for r in c["server"].requests
+        if r[0] == "POST" and r[1] == "/googlechat" and isinstance(r[3], dict)
+    ]
+
+
+def test_step_notifications_happy_path():
+    with scenario_env("notify-steps") as c:
+        start(c)
+        texts = _chat_texts(c)
+        # phase_started + phase_completed + the planning human gate
+        assert any("Spec Validation — started" in t for t in texts), texts
+        assert any("Feasibility — started" in t for t in texts)
+        assert any("Planning — started" in t for t in texts)
+        assert any("Spec Validation — completed" in t for t in texts)
+        gates = [t for t in texts if "waiting for human" in t]
+        assert len(gates) == 1 and "Planning" in gates[0]
+        assert "factory-resume --workdir" in gates[0] and "--approve" in gates[0]
+        assert "Dashboard: http://127.0.0.1:8765/?run=" in gates[0], gates[0]
+        first_count = len(texts)
+
+        resume(c, "--approve")
+        texts = _chat_texts(c)
+        new = texts[first_count:]
+        # gate resolved, later phases started, MR approval gate notified
+        assert any("Gate resolved: approve" in t for t in new), new
+        assert any("Implementation — started" in t for t in new)
+        assert any("Testing — started" in t for t in new)
+        mr_gates = [t for t in new if "waiting for human" in t]
+        assert len(mr_gates) == 1 and "Mr Creation" in mr_gates[0], new
+        # earlier notifications are not resent on resume
+        assert sum("Spec Validation — started" in t for t in texts) == 1
+        assert sum("waiting for human" in t for t in texts) == 2
+        second_count = len(texts)
+
+        resume(c, "--approve")
+        texts = _chat_texts(c)
+        tail = texts[second_count:]
+        assert any("ready for review" in t for t in tail), tail  # final notification
+        # an idempotent resume after COMPLETED sends nothing more
+        resume(c)
+        assert len(_chat_texts(c)) == len(texts)
+
+
+def test_step_notifications_none_and_filter():
+    # FACTORY_NOTIFY_STEPS=none: only the final notification is sent.
+    with scenario_env("notify-none", config_extra={"FACTORY_NOTIFY_STEPS": "none"}) as c:
+        start(c)
+        assert _chat_texts(c) == []
+        resume(c, "--approve")
+        assert _chat_texts(c) == []
+        resume(c, "--approve")
+        texts = _chat_texts(c)
+        assert len(texts) == 1 and "ready for review" in texts[0], texts
+
+    # a kinds list only sends those kinds
+    with scenario_env("notify-filter",
+                      config_extra={"FACTORY_NOTIFY_STEPS": "waiting_for_human"}) as c:
+        start(c)
+        texts = _chat_texts(c)
+        assert len(texts) == 1 and "waiting for human" in texts[0], texts
+
+
+def test_step_notifications_failure_is_best_effort():
+    # A failing notification endpoint during step notifications must not fail the run.
+    with scenario_env("notify-fail", fail_notification_times=5) as c:
+        out = start(c)
+        assert "WAITING_FOR_HUMAN (planning / approval)" in out.stdout, out.stdout
+        events = (c["run_dir"] / "events.jsonl").read_text()
+        assert "notify_failed" in events, events
+        st = state(c)
+        assert st["status"] == "WAITING_FOR_HUMAN"
 
 
 def test_jira_multiple_md_attachments_requires_choice():
@@ -1514,7 +1950,7 @@ def _unit_factory(base):
 
 
 def test_run_test_commands_evidence():
-    base = Path(tempfile.mkdtemp(prefix="factory-testevidence-", dir="/tmp/opencode"))
+    base = Path(tempfile.mkdtemp(prefix="factory-testevidence-", dir="/tmp/opencode")).resolve()
     try:
         factory = _unit_factory(base)
         worktree = base / "wt"
@@ -1553,7 +1989,7 @@ def test_run_test_commands_evidence():
 def test_review_gate_validation():
     sys.path.insert(0, str(FACTORY_REPO / "scripts"))
     import factory_coordinator as fc
-    base = Path(tempfile.mkdtemp(prefix="factory-review-", dir="/tmp/opencode"))
+    base = Path(tempfile.mkdtemp(prefix="factory-review-", dir="/tmp/opencode")).resolve()
     try:
         factory = _unit_factory(base)
         run_dir = factory.run_dir
@@ -1675,6 +2111,243 @@ def test_testing_unverified_evidence_flow():
         assert "could not confirm" in results["failures"][0]["output_tail"]
 
 
+
+def test_find_sdd_issue_reference():
+    sys.path.insert(0, str(FACTORY_REPO / "scripts"))
+    import find_sdd
+
+    def mkrepo(files):
+        d = Path(tempfile.mkdtemp(prefix="findsdd-", dir="/tmp/opencode"))
+        for rel, content in files.items():
+            f = d / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(content)
+        return d
+
+    try:
+        # Numbered file without an issue reference is not returned.
+        repo = mkrepo({"docs/specs/001-promo-codes.md": "# Promo codes\n"})
+        assert find_sdd.find_sdd(str(repo), "1") == ""
+        proc = subprocess.run(
+            [sys.executable, str(FACTORY_REPO / "scripts/find_sdd.py"), str(repo), "1"],
+            capture_output=True, text=True)
+        assert proc.returncode == 1, proc
+        assert "Ignoring" in proc.stderr and "001-promo-codes.md" in proc.stderr
+        assert "No SDD found" in proc.stderr
+        shutil.rmtree(repo)
+
+        # A file referencing the issue URL is found by any name.
+        repo = mkrepo({"docs/specs/003-modal-width.md":
+                       "# Modal\nGitHub issue: https://github.com/o/r/issues/1\n"})
+        assert find_sdd.find_sdd(str(repo), "1") == str(repo / "docs/specs/003-modal-width.md")
+        shutil.rmtree(repo)
+
+        # "#10" does not count as a reference to issue 1.
+        repo = mkrepo({"docs/specs/001-x.md": "# Spec\nRefs #10.\n"})
+        assert find_sdd.find_sdd(str(repo), "1") == ""
+        shutil.rmtree(repo)
+
+        # Two referencing files -> ambiguous.
+        repo = mkrepo({"docs/specs/002-a.md": "Refs #1\n",
+                       "specs/003-b.md": "see #1\n"})
+        assert find_sdd.find_sdd(str(repo), "1") is None
+        shutil.rmtree(repo)
+
+        # Jira keys are matched case-insensitively.
+        repo = mkrepo({"docs/specs/005-x.md": "Covers gkpro-44 scope\n"})
+        assert find_sdd.find_sdd(str(repo), "GKPRO-44") == str(repo / "docs/specs/005-x.md")
+        shutil.rmtree(repo)
+
+        # Exact conventional paths win over content references.
+        repo = mkrepo({"specs/1.md": "exact\n",
+                       "docs/specs/002-x.md": "Refs #1\n"})
+        assert find_sdd.find_sdd(str(repo), "1") == str(repo / "specs/1.md")
+        shutil.rmtree(repo)
+    finally:
+        pass
+
+def test_orca_cli_resolution():
+    sys.path.insert(0, str(FACTORY_REPO / "scripts"))
+    import factory_coordinator as fc
+
+    keys = ("FACTORY_ORCA_CLI", "ORCA_CLI_COMMAND",
+            "ORCA_DEV_REPO_ROOT", "ORCA_TERMINAL_HANDLE")
+    saved = {k: os.environ.get(k) for k in keys}
+
+    def clear():
+        for key in keys:
+            os.environ.pop(key, None)
+
+    try:
+        clear()
+        os.environ["FACTORY_ORCA_CLI"] = "/bin/echo"
+        assert fc.orca_cli() == "/bin/echo"
+        clear()
+        os.environ["ORCA_CLI_COMMAND"] = "/bin/echo"
+        assert fc.orca_cli() == "/bin/echo"
+        clear()
+
+        orig_platform, orig_which = sys.platform, fc.shutil.which
+        try:
+            sys.platform = "darwin"
+            fc.shutil.which = lambda c: "/usr/bin/orca" if c == "orca" else None
+            assert fc.orca_cli() == "orca"
+            fc.shutil.which = lambda c: \
+                "/usr/bin/orca-ide" if c == "orca-ide" else None
+            assert fc.orca_cli() == "orca-ide"  # macOS fallback
+
+            sys.platform = "linux"
+            fc.shutil.which = lambda c: \
+                "/usr/bin/orca-ide" if c == "orca-ide" else None
+            assert fc.orca_cli() == "orca-ide"
+            fc.shutil.which = lambda c: "/usr/bin/orca" if c == "orca" else None
+            try:
+                fc.orca_cli()
+            except fc.CoordinatorError:
+                pass
+            else:
+                raise AssertionError("bare 'orca' must be rejected on Linux")
+            os.environ["ORCA_TERMINAL_HANDLE"] = "handle-1"
+            assert fc.orca_cli() == "orca"
+        finally:
+            sys.platform = orig_platform
+            fc.shutil.which = orig_which
+    finally:
+        clear()
+        for key, value in saved.items():
+            if value is not None:
+                os.environ[key] = value
+
+
+def test_factory_common_bash32():
+    bash_test = r'''
+set -euo pipefail
+ROOT="$1"
+source "$ROOT/scripts/factory-common.sh"
+
+# Case-conversion helpers (bash 3.2 lacks ${var,,} / ${var^^}).
+[[ "$(factory_lower 'GitHub.COM')" == "github.com" ]] || { echo "lower failed" >&2; exit 10; }
+[[ "$(factory_upper 'gkpro-44')" == "GKPRO-44" ]] || { echo "upper failed" >&2; exit 11; }
+
+# SCM_REPO_ID for a mixed-case GitHub origin must match the old ${var,,} output.
+REPO="$(mktemp -d)/repo"
+R2=""; R3=""
+trap 'rm -rf "$(dirname "$REPO")" "$TMPBIN" "$R2" "$R3"' EXIT
+git init -q -b main "$REPO"
+git -C "$REPO" remote add origin "https://GitHub.com/Org/Repo.git"
+GITHUB_HOST=github.com factory_resolve_origin "$REPO"
+[[ "$SCM_REPO_ID" == "github.com__Org__Repo" ]] || { echo "repo id: $SCM_REPO_ID" >&2; exit 12; }
+[[ "$SCM_PROVIDER" == "github" ]] || { echo "provider: $SCM_PROVIDER" >&2; exit 13; }
+
+factory_normalize_issue "gkpro-44"
+[[ "$ISSUE_KEY" == "GKPRO-44" ]] || { echo "issue key: $ISSUE_KEY" >&2; exit 14; }
+
+# ---- git remote selection ----
+export GITHUB_HOST=github.com GITLAB_BASE_URL=https://gitlab.example.com
+R2="$(mktemp -d)"
+git init -q -b main "$R2"
+git -C "$R2" remote add origin "https://git.internal.example/grp/repo.git"
+git -C "$R2" remote add github "https://github.com/acme/widgets.git"
+git -C "$R2" config branch.main.remote github
+git -C "$R2" config branch.main.merge refs/heads/main
+
+# upstream remote wins over an unsupported origin
+factory_resolve_origin "$R2" 2>/dev/null
+[[ "$SCM_REMOTE" == "github" && "$SCM_PROVIDER" == "github" \
+   && "$SCM_REPO_ID" == "github.com__acme__widgets" ]] \
+  || { echo "upstream pick failed: $SCM_REMOTE $SCM_REPO_ID" >&2; exit 20; }
+
+# explicit FACTORY_GIT_REMOTE naming an unsupported remote is a hard error
+if FACTORY_GIT_REMOTE=origin factory_resolve_origin "$R2" 2>/dev/null; then
+  echo "unsupported explicit remote accepted" >&2; exit 21
+fi
+
+# git config factory.remote beats FACTORY_GIT_REMOTE and the branch upstream
+git -C "$R2" remote add gitlab "https://gitlab.example.com/grp/repo.git"
+git -C "$R2" config branch.main.remote gitlab
+git -C "$R2" config factory.remote github
+if FACTORY_GIT_REMOTE=gitlab factory_resolve_origin "$R2" 2>/dev/null; then
+  [[ "$SCM_REMOTE" == "github" ]] || { echo "factory.remote lost: $SCM_REMOTE" >&2; exit 22; }
+else
+  echo "factory.remote pick failed" >&2; exit 22
+fi
+git -C "$R2" config --unset factory.remote
+git -C "$R2" config --unset branch.main.remote
+
+# preference list skips missing and unsupported entries
+if FACTORY_GIT_REMOTE='gone, origin, github' factory_resolve_origin "$R2" 2>/dev/null; then
+  [[ "$SCM_REMOTE" == "github" ]] || { echo "list pick: $SCM_REMOTE" >&2; exit 23; }
+else
+  echo "preference list resolution failed" >&2; exit 23
+fi
+
+# list with no matching remote -> error listing remotes
+if FACTORY_GIT_REMOTE='gone,origin' factory_resolve_origin "$R2" 2>"$R2/err.txt"; then
+  echo "non-matching list accepted" >&2; exit 24
+fi
+grep -q "github" "$R2/err.txt" || { echo "list error lacks remote list" >&2; exit 24; }
+
+# no upstream, unsupported origin, exactly one supported remote -> picked
+git -C "$R2" remote remove gitlab
+if factory_resolve_origin "$R2" 2>/dev/null; then
+  [[ "$SCM_REMOTE" == "github" ]] || { echo "single supported: $SCM_REMOTE" >&2; exit 25; }
+else
+  echo "single supported pick failed" >&2; exit 25
+fi
+
+# two supported remotes, no upstream, unsupported origin -> error listing remotes
+git -C "$R2" remote add gitlab "https://gitlab.example.com/grp/repo.git"
+if factory_resolve_origin "$R2" 2>"$R2/err.txt"; then
+  echo "ambiguous remotes accepted" >&2; exit 26
+fi
+grep -q "gitlab.example.com" "$R2/err.txt" && grep -q "github.com" "$R2/err.txt" \
+  || { echo "ambiguous error lacks listing" >&2; exit 26; }
+
+# explicit --remote argument wins over everything
+if factory_resolve_origin "$R2" github 2>/dev/null; then
+  [[ "$SCM_REMOTE" == "github" ]] || { echo "arg pick: $SCM_REMOTE" >&2; exit 27; }
+else
+  echo "arg pick failed" >&2; exit 27
+fi
+
+# supported origin and no upstream -> origin (unchanged behaviour)
+R3="$(mktemp -d)"
+git init -q -b main "$R3"
+git -C "$R3" remote add origin "https://github.com/acme/widgets.git"
+factory_resolve_origin "$R3" 2>/dev/null
+[[ "$SCM_REMOTE" == "origin" && "$SCM_PROVIDER" == "github" ]] \
+  || { echo "origin default: $SCM_REMOTE" >&2; exit 28; }
+unset GITHUB_HOST GITLAB_BASE_URL
+
+# Orca CLI resolver with fake 'orca' and 'orca-ide' on PATH.
+TMPBIN="$(mktemp -d)"
+for name in orca orca-ide; do
+  printf '#!/bin/sh\nexit 0\n' > "$TMPBIN/$name"
+  chmod +x "$TMPBIN/$name"
+done
+export PATH="$TMPBIN:$PATH"
+unset FACTORY_ORCA_CLI ORCA_CLI_COMMAND ORCA_DEV_REPO_ROOT ORCA_TERMINAL_HANDLE
+factory_resolve_orca_cli
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  [[ "$FACTORY_ORCA_CLI" == "orca" ]] || { echo "cli: $FACTORY_ORCA_CLI" >&2; exit 15; }
+else
+  [[ "$FACTORY_ORCA_CLI" == "orca-ide" ]] || { echo "cli: $FACTORY_ORCA_CLI" >&2; exit 16; }
+fi
+export FACTORY_ORCA_CLI="$TMPBIN/orca-ide"
+factory_resolve_orca_cli
+[[ "$FACTORY_ORCA_CLI" == "$TMPBIN/orca-ide" ]] || { echo "override failed" >&2; exit 17; }
+unset FACTORY_ORCA_CLI
+export ORCA_CLI_COMMAND="$TMPBIN/orca"
+factory_resolve_orca_cli
+[[ "$FACTORY_ORCA_CLI" == "$TMPBIN/orca" ]] || { echo "ORCA_CLI_COMMAND failed" >&2; exit 18; }
+'''
+    proc = subprocess.run(
+        ["/bin/bash", "-c", bash_test, "-", str(FACTORY_REPO)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+
+
 def test_testing_zero_detected_tests_fails():
     with scenario_env(
         "zero-tests",
@@ -1699,9 +2372,105 @@ def test_testing_zero_detected_tests_fails():
         assert "ran no tests" in results["failures"][0]["output_tail"]
 
 
+def test_worker_completed_by_outputs_happy_path():
+    sc = {"never_settles": True}
+    extra = {
+        "FACTORY_WORKER_IDLE_GRACE_SECONDS": "0.05",
+        "FACTORY_WORKER_IDLE_FAIL_SECONDS": "5",
+    }
+    with scenario_env("outputs-done", scenario=sc, config_extra=extra) as c:
+        out = start(c)
+        assert "WAITING_FOR_HUMAN (planning / approval)" in out.stdout, out.stdout
+        assert "without worker_done" in out.stdout
+        out = resume(c, "--approve")
+        assert "WAITING_FOR_HUMAN (mr_creation / approval)" in out.stdout, out.stdout
+        out = resume(c, "--approve")
+        assert "Status: COMPLETED" in out.stdout, out.stdout
+        st = state(c)
+        assert st["status"] == "COMPLETED"
+        events = (c["run_dir"] / "events.jsonl").read_text()
+        done_phases = re.findall(
+            r'"worker_completed_by_outputs".*?"phase": "(\w+)"', events)
+        assert sorted(done_phases) == sorted([
+            "spec_validation", "feasibility", "planning",
+            "implementation", "independent_review",
+        ]), done_phases
+        # every worker was stopped best-effort after completion by outputs
+        dispatches = orca_state(c)["dispatches"].values()
+        worker_dispatches = [d for d in dispatches if d.get("outputs_written")]
+        assert worker_dispatches and all(
+            d["state"] == "stopped" for d in worker_dispatches), dispatches
+        # no worker ever settled its task
+        tasks = orca_state(c)["tasks"].values()
+        assert all(t["status"] != "completed" for t in tasks)
+
+
+def test_worker_outputs_wait_for_idle():
+    sc = {"never_settles": True, "worker_activity": "working"}
+    extra = {
+        "FACTORY_WORKER_IDLE_GRACE_SECONDS": "0.05",
+        "FACTORY_WORKER_IDLE_FAIL_SECONDS": "5",
+    }
+    with scenario_env("outputs-busy", scenario=sc, config_extra=extra) as c:
+        # outputs are written but the worker still reports activity=working:
+        # completion-by-outputs must wait until the turn ends
+        def flip():
+            time.sleep(1.0)
+            update_scenario(c, worker_activity="done")
+        thread = threading.Thread(target=flip)
+        thread.start()
+        t0 = time.monotonic()
+        out = start(c)
+        elapsed = time.monotonic() - t0
+        thread.join()
+        assert "WAITING_FOR_HUMAN (planning / approval)" in out.stdout, out.stdout
+        assert elapsed >= 0.9, f"completed before the worker went idle ({elapsed:.2f}s)"
+        events = (c["run_dir"] / "events.jsonl").read_text()
+        assert "worker_completed_by_outputs" in events
+
+
+def test_worker_idle_without_outputs_fails():
+    sc = {"never_settles": True, "suppress_outputs": True}
+    extra = {
+        "FACTORY_WORKER_IDLE_GRACE_SECONDS": "0.05",
+        "FACTORY_WORKER_IDLE_FAIL_SECONDS": "0.3",
+    }
+    with scenario_env("outputs-missing", scenario=sc, config_extra=extra) as c:
+        out = start(c, check=False)
+        assert out.returncode == 1, (out.stdout, out.stderr)
+        st = state(c)
+        assert st["status"] == "FAILED"
+        assert st["phases"]["spec_validation"]["failures"] == 3
+        feedback = st["phases"]["spec_validation"]["last_feedback"]
+        assert "finished its turn without writing valid outputs" in feedback, feedback
+
+
+def test_worker_outputs_disabled_flag_times_out():
+    sc = {"never_settles": True}
+    extra = {
+        "FACTORY_ACCEPT_OUTPUTS_WITHOUT_DONE": "0",
+        "FACTORY_PHASE_TIMEOUT_SECONDS": "1",
+    }
+    with scenario_env("outputs-off", scenario=sc, config_extra=extra) as c:
+        out = start(c, check=False)
+        assert out.returncode == 1, (out.stdout, out.stderr)
+        st = state(c)
+        assert st["status"] == "FAILED"
+        events = (c["run_dir"] / "events.jsonl").read_text()
+        assert "worker_completed_by_outputs" not in events
+        feedback = st["phases"]["spec_validation"]["last_feedback"]
+        assert "timed out" in feedback, feedback
+
+
 def main():
     tests = [
         test_happy_path,
+        test_non_origin_remote_flow,
+        test_resume_scans_remotes_for_run,
+        test_agent_supports_model,
+        test_agent_without_model_selection,
+        test_default_agent_passes_model,
+        test_agent_model_selection_override,
         test_questions_gate_and_review_cycle,
         test_review_exhaustion_blocks,
         test_test_failure_loops_to_implementation,
@@ -1713,6 +2482,13 @@ def main():
         test_gitlab_merge_request,
         test_jira_issue_to_github_pr,
         test_jira_attachment_sdd_flow,
+        test_github_business_sdd_flow,
+        test_github_sdd_comment_variants,
+        test_github_sdd_attached_file,
+        test_github_sdd_oversized_writeback,
+        test_step_notifications_happy_path,
+        test_step_notifications_none_and_filter,
+        test_step_notifications_failure_is_best_effort,
         test_jira_multiple_md_attachments_requires_choice,
         test_jira_without_sdd_attachment_fails,
         test_sdd_draft_reject_redrafts,
@@ -1727,9 +2503,16 @@ def main():
         test_inline_test_commands_rejected,
         test_detect_test_count,
         test_run_test_commands_evidence,
+        test_find_sdd_issue_reference,
+        test_orca_cli_resolution,
+        test_factory_common_bash32,
         test_review_gate_validation,
         test_testing_unverified_evidence_flow,
         test_testing_zero_detected_tests_fails,
+        test_worker_completed_by_outputs_happy_path,
+        test_worker_outputs_wait_for_idle,
+        test_worker_idle_without_outputs_fails,
+        test_worker_outputs_disabled_flag_times_out,
     ]
     only = os.environ.get("FACTORY_TEST_ONLY", "").strip()
     for test in tests:

@@ -55,8 +55,8 @@ def _request_json(method, url, headers, payload=None, timeout=30):
         raise PublishError(f"Could not reach SCM API {url}: {exc.reason}") from exc
 
 
-def git_push(worktree, branch, provider, token):
-    """Push HEAD to the origin branch without putting tokens in argv/logs."""
+def git_push(worktree, branch, provider, token, remote="origin"):
+    """Push HEAD to the remote branch without putting tokens in argv/logs."""
     if not branch:
         raise PublishError("Cannot push without a branch name")
     full_ref = branch if branch.startswith("refs/heads/") else f"refs/heads/{branch}"
@@ -65,14 +65,14 @@ def git_push(worktree, branch, provider, token):
     try:
         # Use the configured URL so url.<mirror>.insteadOf rewrites used for
         # offline/mirrored pushes do not hide HTTPS credentials requirements.
-        remote = subprocess.run(
-            ["git", "-C", worktree, "config", "--get", "remote.origin.url"],
+        remote_url = subprocess.run(
+            ["git", "-C", worktree, "config", "--get", f"remote.{remote}.url"],
             capture_output=True, text=True, check=True, timeout=30,
         ).stdout.strip()
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        raise PublishError(f"Could not read git origin from {worktree}: {exc}") from exc
+        raise PublishError(f"Could not read git remote '{remote}' from {worktree}: {exc}") from exc
 
-    if remote.startswith("http://") or remote.startswith("https://"):
+    if remote_url.startswith("http://") or remote_url.startswith("https://"):
         if not token:
             raise PublishError("Missing factory SCM token for HTTPS push")
         username = "x-access-token" if provider == "github" else "oauth2"
@@ -88,7 +88,7 @@ def git_push(worktree, branch, provider, token):
     refspec = f"HEAD:{full_ref}"
     try:
         result = subprocess.run(
-            ["git", "-C", worktree, "push", "origin", refspec],
+            ["git", "-C", worktree, "push", remote, refspec],
             capture_output=True, text=True, env=env, timeout=180,
         )
     except subprocess.TimeoutExpired as exc:
@@ -242,6 +242,7 @@ def main():
     parser.add_argument("--title", required=True)
     parser.add_argument("--body-file", required=True)
     parser.add_argument("--worktree", default="")
+    parser.add_argument("--remote", default="origin")
     parser.add_argument("--output", default="")
     args = parser.parse_args()
 
@@ -250,7 +251,7 @@ def main():
             body = handle.read()
         if args.worktree:
             token = os.environ.get("GITHUB_TOKEN" if args.provider == "github" else "GITLAB_TOKEN", "")
-            git_push(args.worktree, args.branch, args.provider, token)
+            git_push(args.worktree, args.branch, args.provider, token, args.remote)
         token = os.environ.get("GITHUB_TOKEN" if args.provider == "github" else "GITLAB_TOKEN", "")
         if args.provider == "github":
             result = create_github_pr(
